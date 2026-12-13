@@ -1,0 +1,129 @@
+; P3 测试：R2NO-TODO 占位符 + manifest.noml 与独立 golden 结构化比对
+; golden 按规则表独立写定，不是工具输出拷贝。
+
+# std/fs
+# std/noml
+# norust/tests/assert
+# norust/src/ir
+# norust/src/emit
+# norust/src/audit
+
+read-text = (path str) (s str) {
+    s = ''
+    b = fs.read-file(path)
+    b.len() > 0 -> {
+        v = b.to-str()
+        v: {
+            ok -> s = it
+
+            -> _
+        }
+    }
+}
+
+; entry-field: 读 manifest 第 i 个占位符的字符串字段（每次重新 parse，避开句柄消费）
+entry-field = (text str, i i64, key str) (v str) {
+    v = ''
+    parsed = noml.parse(text)
+    parsed: {
+        ok -> {
+            d = it
+            arr = d.get('placeholders')
+            arr: {
+                ok -> {
+                    ap = it
+                    nd = d.node-pool.at(ap, i)
+                    nd: {
+                        ok -> {
+                            got = d.node-pool.get-str(it, key)
+                            got: {
+                                ok -> v = it
+
+                                -> _
+                            }
+                        }
+
+                        -> _
+                    }
+                }
+
+                -> _
+            }
+        }
+
+        -> _
+    }
+}
+
+count-placeholders = (text str) (n i64) {
+    n = 0
+    parsed = noml.parse(text)
+    parsed: {
+        ok -> {
+            d = it
+            arr = d.get('placeholders')
+            arr: {
+                ok -> n = d.node-pool.len(it)
+
+                -> _
+            }
+        }
+
+        -> _
+    }
+}
+
+check-manifest = (got str, want str, i i64, key str) {
+    a = entry-field(got, i, key)
+    b = entry-field(want, i, key)
+    assert.assert-str-eq(a, b, 'manifest[' - i.to-str() - '].' - key)
+}
+
+rast-path = 'norust/tests/fixtures/names-lib/rast.json'
+want-path = 'norust/tests/fixtures/names-lib/want-manifest.noml'
+
+b = emit.bundle(rast-path, 'out/names.no')
+got = b.get-str('manifest')
+got: {
+    ok -> {
+        manifest = it
+        want = read-text(want-path)
+        assert.assert-true(want.len() > 0, 'want-manifest.noml loaded')
+
+        declared = b.get-i64('placeholders')
+        declared: {
+            ok -> assert.assert-eq(it, 2, 'bundle placeholder count')
+
+            -> assert.assert-true(false, 'bundle placeholder count present')
+        }
+        assert.assert-eq(count-placeholders(manifest), 2, 'manifest parses with 2 entries')
+
+        i = 0
+        (i < 2) {
+            check-manifest(manifest, want, i, 'id')
+            check-manifest(manifest, want, i, 'reason')
+            check-manifest(manifest, want, i, 'rast-path')
+            check-manifest(manifest, want, i, 'output-loc')
+            check-manifest(manifest, want, i, 'status')
+            i = ir.inc(i)
+        }
+
+        src = b.get-str('text')
+        src: {
+            ok -> {
+                begins = audit.sub-count(it, '; ==== R2NO-TODO id=')
+                ends = audit.sub-count(it, '; ==== END R2NO-TODO ')
+                assert.assert-eq(begins, 2, 'begin marker count')
+                assert.assert-eq(ends, 2, 'end marker count')
+            }
+
+            -> assert.assert-true(false, 'bundle text present')
+        }
+    }
+
+    -> assert.assert-true(false, 'bundle manifest present')
+}
+
+assert.summary()
+fcount = assert.failed-count()
+fcount > 0 -> exit(1)

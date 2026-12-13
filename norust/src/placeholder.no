@@ -1,0 +1,120 @@
+; placeholder.no — R2NO-TODO 占位符 + manifest.noml（P3）
+;
+; 不可映射的 RAST item 生成：
+;   1. 合法 Nolang 的 ... 占位语句 + 空函数（no vet --strict / no build 均通过）
+;   2. 可定位的 begin/end 注释标记（id / reason / rast-path / source / hint）
+;   3. manifest.noml（noml.doc 构造 API；全裸键；可被 noml.parse 读回）
+;
+; 注意：RAST 导出器当前不提供 span，因此 manifest 的 span 字段写 'unavailable'，
+; 不伪造行号；定位依靠 rast-path + output-loc。
+
+# std/json
+# std/noml
+# norust/src/ir
+
+MANIFEST-SCHEMA = 'r2no-manifest/1'
+STATUS-OPEN = 'open'
+KIND-ITEM = 'item'
+EXPECTED-TYPE = 'unit'
+
+; seq-id: 稳定占位符 id，ITEM-0001 起
+seq-id = (seq i64) (id str) {
+    id = 'ITEM-'
+    seq < 10 -> id = id - '000'
+    seq >= 10 && seq < 100 -> id = id - '00'
+    seq >= 100 && seq < 1000 -> id = id - '0'
+    id = id - seq.to-str()
+}
+
+; reason-for-kind: 封闭原因码集内的保守映射
+; impl 承载 trait/泛型语义 → trait；其余已知但无法映射的 item → unknown
+reason-for-kind = (kind str) (reason str) {
+    reason = 'unknown'
+    kind == 'impl' -> reason = 'trait'
+}
+
+; block: 单个 item 位占位符源码块（固定 10 行，含 no fmt 稳定的空行）
+; 末行 ... 是 Nolang 占位语句：strict vet 要求独立注释后必须跟语句，
+; 同时它也表达“此处待 AI 改写”的语义。
+block = (id str, reason str, rast-path str, snippet str, hint str) (text str) {
+    fname = 'r2no-todo-' - id.slice(5, id.count())
+    text = '; ==== R2NO-TODO id=' - id - ' reason=' - reason - ' kind=item expected=unit\n'
+    text = text - '; rast-path: ' - rast-path - '\n'
+    text = text - '; source: ' - snippet - '\n'
+    text = text - '; hint: ' - hint - '\n'
+    text = text - fname - ' = () {\n'
+    text = text - '    ...\n'
+    text = text - '}\n'
+    text = text - '\n'
+    text = text - '; ==== END R2NO-TODO ' - id - ' ====\n'
+    text = text - '...\n'
+}
+
+; 常量以函数暴露：strict lint 不把跨模块常量引用计为使用，
+; 直接定义的常量会被判 unused，故提供零参读取函数。
+status-open = () (s str) {
+    s = STATUS-OPEN
+}
+
+kind-item = () (s str) {
+    s = KIND-ITEM
+}
+
+expected-type = () (s str) {
+    s = EXPECTED-TYPE
+}
+
+; json-get-str: 安全读取字符串字段
+json-get-str = (node json, key str) (v str) {
+    v = ''
+    got = node.get-str(key)
+    got: {
+        ok -> v = it
+
+        -> _
+    }
+}
+
+; manifest-text: 构造 manifest.noml 文本
+; 每个占位符写 id / kind / reason / rast-path / span / source-snippet /
+; expected-type / output-loc / status / hint，全部裸键。
+manifest-text = (input-file str, syn-serde str, phs json) (s str) {
+    d = noml.new()
+    root = d.new-obj()
+    d.put(root, 'schema', d.new-str(MANIFEST-SCHEMA))
+
+    input = d.new-obj()
+    d.put(input, 'file', d.new-str(input-file))
+    d.put(input, 'syn-serde', d.new-str(syn-serde))
+    d.put(root, 'input', input)
+
+    arr = d.new-arr()
+    cnt = phs.arr-len()
+    i = 0
+    (i < cnt) {
+        item = phs.arr-get(i)
+        item: {
+            ok -> {
+                ph = it
+                e = d.new-obj()
+                d.put(e, 'id', d.new-str(json-get-str(ph, 'id')))
+                d.put(e, 'kind', d.new-str(json-get-str(ph, 'kind')))
+                d.put(e, 'reason', d.new-str(json-get-str(ph, 'reason')))
+                d.put(e, 'rast-path', d.new-str(json-get-str(ph, 'rast-path')))
+                d.put(e, 'span', d.new-str('unavailable'))
+                d.put(e, 'source-snippet', d.new-str(json-get-str(ph, 'source-snippet')))
+                d.put(e, 'expected-type', d.new-str(json-get-str(ph, 'expected-type')))
+                d.put(e, 'output-loc', d.new-str(json-get-str(ph, 'output-loc')))
+                d.put(e, 'status', d.new-str(json-get-str(ph, 'status')))
+                d.put(e, 'hint', d.new-str(json-get-str(ph, 'hint')))
+                d.push(arr, e)
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+    d.put(root, 'placeholders', arr)
+    d.set-root(root)
+    s = d.stringify()
+}

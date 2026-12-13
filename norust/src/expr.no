@@ -1,0 +1,2540 @@
+; expr.no — P12：RAST 函数体语句 / 表达式 → Nolang 函数体行
+;
+; 仅处理 A 类数值函数（参数与返回类型均为 i64 / f64）：
+;   let / expr / return / assign / if / while / for 语句，
+;   path / lit / binary / if / call 表达式。
+; Rust 普通函数调用（Expr::Call，func 为 path）按同名/限定名符号解析为 Nolang 调用：
+; 单段 identity → identity，多段 math::double → math-double（P12 mod 前缀）；
+; P15 起 method_call → receiver.method(args)，field → base.field（方法体内 `self.n`
+; 发射为 `.n`），struct literal → 多行 `T{\n f: v\n}` 临时绑定；以上均要求
+; 编译器已修复 struct 名与内置 union 同名时的槽位降级（见方案 §15.18）。
+; 整数二元运算按 Nolang 语义生成 #{overflow=wrap} + match 解包；
+; Rust `for x in a..b` 降级为非空守卫 + Nolang 范围循环（半开/闭区间）；
+; P17 起 `(a..b).filter(...)` / `.fold(...)` / `.filter(...).collect()` 也直接降级。
+; 不支持的节点生成 `; r2no:` 注释，不静默丢弃语义。
+; 同模块多输出合法（跨模块只暴露单输出 emit-body）。
+
+# std/json
+# norust/src/ir
+# norust/src/mono
+
+; CLOSURES: 当前函数体可见的闭包表（name → 完整 closure 节点），由 emit-body 重置。
+; 内联策略：let f = |v| body 记录 f；调用 f(arg) 时绑定 v=arg 并内联 body。
+CLOSURES = json.new()
+
+; P27：多返回值函数的出参表。单返回值沿用 `r`；Rust 返回元组时发出多个出参，
+; 名为 r0 / r1 / ...，由 emit-fn-one 在发射函数体前用 set-out-arity 设置。
+OUT-CTX = json.new()
+
+; set-out-arity: 设置当前函数体出参个数（1 = 单返回值）
+set-out-arity = (n i64) {
+    OUT-CTX.set-i64('arity', n)
+}
+
+; out-arity: 当前函数体出参个数
+out-arity = () (n i64) {
+    n = 1
+    g = OUT-CTX.get-i64('arity')
+    g: {
+        ok -> n = it
+
+        err -> _
+
+        nil -> _
+    }
+}
+
+; ret-name: 第 i 个出参名（arity == 1 时是 `r`，多返回值是 r0 / r1 / ...）
+ret-name = (i i64, arity i64) (s str) {
+    s = ''
+    s.push-str('r')
+    arity > 1 -> s.push-str(i.to-str())
+}
+
+; closure-get: 按名字取闭包节点（空 json 表示未绑定）
+closure-get = (name str) (node json) {
+    node = json.new()
+    got = CLOSURES.get(name)
+    got: {
+        ok -> node = it
+
+        -> _
+    }
+}
+
+; get-str-or: 安全读字符串字段
+get-str-or = (node json, key str, fallback str) (v str) {
+    v = fallback
+    got = node.get-str(key)
+    got: {
+        ok -> v = it
+
+        -> _
+    }
+}
+
+; get-child-or: 安全读子 json
+get-child-or = (node json, key str) (v json) {
+    v = json.new()
+    got = node.get(key)
+    got: {
+        ok -> v = it
+
+        -> _
+    }
+}
+
+; normalize-name: Rust ident → Nolang 名称
+normalize-name = (s str) (out str) {
+    lower = s.to-lower()
+    out = lower.replace-str('_', '-')
+}
+
+; append-line: 复制行数组并追加一行（保持纯函数，避免 inparmut）
+append-line = (lines json, s str) (out json) {
+    out = json.new()
+    n = lines.arr-len()
+    i = 0
+    (i < n) {
+        v = lines.arr-get(i)
+        v: {
+            ok -> out.arr-push(it)
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+    out.arr-push-str(s)
+}
+
+; append-lines: 复制 a 后追加 b 的全部行
+append-lines = (a json, b json) (out json) {
+    out = json.new()
+    na = a.arr-len()
+    i = 0
+    (i < na) {
+        v = a.arr-get(i)
+        v: {
+            ok -> out.arr-push(it)
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+    nb = b.arr-len()
+    j = 0
+    (j < nb) {
+        v2 = b.arr-get(j)
+        v2: {
+            ok -> out.arr-push(it)
+
+            -> _
+        }
+        j = ir.inc(j)
+    }
+}
+
+; append-indented: 复制行数组并给每行加 4 空格缩进（空行保持为空）
+append-indented = (lines json) (out json) {
+    out = json.new()
+    n = lines.arr-len()
+    i = 0
+    (i < n) {
+        v = lines.arr-get(i)
+        v: {
+            ok -> {
+                node json = it
+                s = node.str()
+                s == '' -> out.arr-push-str('')
+                s != '' -> out.arr-push-str('    ' - s)
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; quote-str: Rust 字符串字面量内容 → Nolang 单引号字面量
+quote-str = (s str) (out str) {
+    out = '\''
+    c <- s: {
+        c == '\'' -> {
+            out = out - '\\'
+            out = out - '\''
+        }
+        c == '\\' -> {
+            out = out - '\\'
+            out = out - '\\'
+        }
+        c != '\'' && c != '\\' -> out = out - c
+    }
+    out = out - '\''
+}
+
+; op-map: Rust binary op → Nolang op；空串表示不支持
+op-map = (op str) (s str) {
+    s = ''
+    op == '+' -> s = '+'
+    op == '-' -> s = '-'
+    op == '*' -> s = '*'
+    op == '/' -> s = '/'
+    op == '%' -> s = '%'
+    op == '==' -> s = '=='
+    op == '!=' -> s = '!='
+    op == '<' -> s = '<'
+    op == '<=' -> s = '<='
+    op == '>' -> s = '>'
+    op == '>=' -> s = '>='
+}
+
+; is-compound-op: `+=` / `-=` / `*=` / `/=` 复合赋值运算符
+is-compound-op = (op str) (yes bool) {
+    yes = false
+    op == '+=' -> yes = true
+    op == '-=' -> yes = true
+    op == '*=' -> yes = true
+    op == '/=' -> yes = true
+}
+
+; compound-base-op: 复合赋值运算符 → 基础二元运算符
+compound-base-op = (op str) (base str) {
+    base = op.slice(0, 1)
+}
+
+; is-cmp-op: 比较运算返回 bool，不需要 overflow 注解与解包
+is-cmp-op = (op str) (yes bool) {
+    yes = false
+    op == '==' -> yes = true
+    op == '!=' -> yes = true
+    op == '<' -> yes = true
+    op == '<=' -> yes = true
+    op == '>' -> yes = true
+    op == '>=' -> yes = true
+}
+
+; emit-path: syn path → Nolang 名称
+; 单段（n / i64）取该段；多段（math::double）拼接为 math-double，
+; 与 emit-mod 的模块前缀命名一致（P12）。
+emit-path = (node json) (value str, ok bool) {
+    value = ''
+    ok = false
+    p = get-child-or(node, 'path')
+    segs = get-child-or(p, 'segments')
+    cnt = segs.arr-len()
+    i = 0
+    (i < cnt) {
+        sv = segs.arr-get(i)
+        sv: {
+            ok -> {
+                seg json = it
+                ident = get-str-or(seg, 'ident', '')
+                ident != '' -> {
+                    part = normalize-name(ident)
+                    i > 0 -> value.push-str('-')
+                    value.push-str(part)
+                    ok = true
+                }
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; is-variant-path: 多段且含大写段（Rust CamelCase）的 path 视为 enum variant。
+; 值位置的 `Name::Plain` 要发射为 `name-plain()`，与 emit-enum 的 getter 对应。
+is-variant-path = (node json) (yes bool) {
+    yes = false
+    p = get-child-or(node, 'path')
+    segs = get-child-or(p, 'segments')
+    cnt = segs.arr-len()
+    cnt > 1 -> {
+        i = 0
+        (i < cnt) {
+            sv = segs.arr-get(i)
+            sv: {
+                ok -> {
+                    seg json = it
+                    ident = get-str-or(seg, 'ident', '')
+                    ident.to-lower() != ident -> yes = true
+                }
+
+                -> _
+            }
+            i = ir.inc(i)
+        }
+    }
+}
+
+; emit-lvalue: path / field 左值 → Nolang 名称
+; 方法体内 `self.n` 发射为 `.n`（struct 方法 receiver 的裸成员写法），
+; 普通局部 struct 的 `c.n` 发射为 `c.n`。
+emit-lvalue = (node json) (value str, ok bool) {
+    value = ''
+    ok = false
+    kv = node.obj-key(0)
+    kv: {
+        ok -> {
+            kind = it
+            kind == 'path' -> {
+                value, ok = emit-path(node)
+            }
+            kind == 'field' -> {
+                f = get-child-or(node, 'field')
+                base = get-child-or(f, 'base')
+
+                ; P26：`t.0` 形态 → 直接用登记的元素值（Nolang 无元组）
+                fidx = mono.field-index(f)
+                fidx >= 0 -> {
+                    bv0, bok0 = emit-inline-expr(base)
+                    bok0 -> {
+                        tv = mono.tuple-at(bv0, fidx)
+                        tv != '' -> {
+                            value = tv
+                            ok = true
+                        }
+                    }
+                }
+                fidx < 0 -> {
+                    bv, bok = emit-inline-expr(base)
+                    fname = normalize-name(get-str-or(f, 'ident', ''))
+                    bok && fname != '' -> {
+                        bv == 'self' -> value = '.' - fname
+                        bv != 'self' -> value = bv - '.' - fname
+                        ok = true
+                    }
+                }
+            }
+        }
+
+        -> _
+    }
+}
+
+; emit-inline-expr: 生成可直接内联到 while 条件/赋值左边的表达式字符串
+; 只递归 path / lit / binary，不生成前置行（条件必须在每次迭代重新求值）。
+emit-inline-expr = (node json) (value str, ok bool) {
+    value = ''
+    ok = false
+    kv = node.obj-key(0)
+    kv: {
+        ok -> {
+            kind = it
+            kind == 'path' -> {
+                value, ok = emit-path(node)
+                ok && is-variant-path(node) -> value = value - '()'
+            }
+            kind == 'field' -> {
+                value, ok = emit-lvalue(node)
+            }
+            kind == 'lit' -> {
+                lit = get-child-or(node, 'lit')
+                lk = lit.obj-key(0)
+                lk: {
+                    ok -> {
+                        lkind = it
+                        lkind == 'int' -> {
+                            value = get-str-or(lit, 'int', '0')
+                            ok = true
+                        }
+                        lkind == 'float' -> {
+                            value = get-str-or(lit, 'float', '0.0')
+                            ok = true
+                        }
+                    }
+
+                    -> _
+                }
+            }
+            kind == 'group' || kind == 'paren' -> {
+                wrapper = get-child-or(node, kind)
+                inner = get-child-or(wrapper, 'expr')
+                value, ok = emit-inline-expr(inner)
+            }
+            kind == 'binary' -> {
+                b = get-child-or(node, 'binary')
+                op = get-str-or(b, 'op', '')
+                sop = op-map(op)
+                sop != '' -> {
+                    left = get-child-or(b, 'left')
+                    right = get-child-or(b, 'right')
+                    lv, lok = emit-inline-expr(left)
+                    rv, rok = emit-inline-expr(right)
+                    lok && rok -> {
+                        value = lv - ' ' - sop - ' ' - rv
+                        ok = true
+                    }
+                }
+            }
+        }
+
+        -> _
+    }
+}
+
+; emit-last-expr: 从仅含单条表达式语句的块中取出表达式（用于 if 分支）
+emit-last-expr = (stmts json, seq i64) (value str, lines json, seq-out i64, ok bool) {
+    value = '0'
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    cnt = stmts.arr-len()
+    cnt > 1 -> ok = false
+    i = 0
+    (i < cnt) {
+        sv = stmts.arr-get(i)
+        sv: {
+            ok -> {
+                stmt = it
+                sk = stmt.obj-key(0)
+                sk: {
+                    ok -> {
+                        skind = it
+                        skind != 'expr' -> ok = false
+                        skind == 'expr' -> {
+                            arr = get-child-or(stmt, 'expr')
+                            ev = arr.arr-get(0)
+                            ev: {
+                                ok -> {
+                                    e json = it
+                                    value, lines, seq-out, ok = emit-expr(e, seq)
+                                }
+
+                                -> ok = false
+                            }
+                        }
+                    }
+
+                    -> ok = false
+                }
+            }
+
+            -> ok = false
+        }
+        i = ir.inc(i)
+    }
+}
+
+; stmts-has-return: 语句列表（含 expr 包裹的 return）是否含提前 return
+stmts-has-return = (stmts json) (yes bool) {
+    yes = false
+    cnt = stmts.arr-len()
+    i = 0
+    (i < cnt) {
+        sv = stmts.arr-get(i)
+        sv: {
+            ok -> {
+                stmt json = it
+                sk = stmt.obj-key(0)
+                sk: {
+                    ok -> {
+                        k = it
+                        k == 'expr' -> {
+                            arr = get-child-or(stmt, 'expr')
+                            ev = arr.arr-get(0)
+                            ev: {
+                                ok -> {
+                                    e json = it
+                                    ek = e.obj-key(0)
+                                    ek: {
+                                        ok -> {
+                                            ekind = it
+                                            ekind == 'return' -> yes = true
+                                        }
+
+                                        -> _
+                                    }
+                                }
+
+                                -> _
+                            }
+                        }
+                    }
+
+                    -> _
+                }
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; if-has-return: if 的分支是否含提前 return（语句级 if 与值 if 的判别）
+if-has-return = (node json) (yes bool) {
+    yes = false
+    inode = get-child-or(node, 'if')
+    then-stmts = get-child-or(inode, 'then_branch')
+    yes = stmts-has-return(then-stmts)
+    ! yes -> {
+        else-node = get-child-or(inode, 'else_branch')
+        else-block = get-child-or(else-node, 'block')
+        else-stmts = get-child-or(else-block, 'stmts')
+        yes = stmts-has-return(else-stmts)
+    }
+}
+
+; emit-if-stmt: 语句级 if（含提前 return）→ 临时 bool + one-shot guard 块
+; 与值 if 不同：分支按语句降级，不生成 `v = ...` 赋值，return 直接透传。
+emit-if-stmt = (node json, seq i64) (lines json, seq-out i64) {
+    lines = json.new()
+    seq-out = seq
+    inode = get-child-or(node, 'if')
+    cond = get-child-or(inode, 'cond')
+    cv, clines, s1, cok = emit-expr(cond, seq)
+    then-stmts = get-child-or(inode, 'then_branch')
+    tlines, s2 = emit-stmts(then-stmts, s1)
+    else-node = get-child-or(inode, 'else_branch')
+    else-block = get-child-or(else-node, 'block')
+    else-stmts = get-child-or(else-block, 'stmts')
+    elines, s3 = emit-stmts(else-stmts, s2)
+    has-else = else-stmts.arr-len() > 0
+    cok -> {
+        cname = 'r2no-c' - seq.to-str()
+        lines = append-lines(lines, clines)
+        lines = append-line(lines, cname - ' = ' - cv)
+        lines = append-line(lines, cname - ' -> {')
+        lines = append-lines(lines, append-indented(tlines))
+        lines = append-line(lines, '}')
+        has-else -> {
+            lines = append-line(lines, '! ' - cname - ' -> {')
+            lines = append-lines(lines, append-indented(elines))
+            lines = append-line(lines, '}')
+        }
+        seq-out = ir.inc(s3)
+    }
+    ! cok -> {
+        lines = append-line(lines, '; r2no: if condition not mapped')
+        lines = append-line(lines, '...')
+        seq-out = s3
+    }
+}
+
+; emit-assign-stmt: `lhs = rhs;` → Nolang 赋值；左边取 path，右边走 emit-expr
+emit-assign-stmt = (e json, seq i64) (lines json, seq-out i64) {
+    lines = json.new()
+    seq-out = seq
+    a = get-child-or(e, 'assign')
+    left = get-child-or(a, 'left')
+    name, nok = emit-lvalue(left)
+    right = get-child-or(a, 'right')
+    value, elines, s2, rok = emit-expr(right, seq)
+    lines = append-lines(lines, elines)
+    nok && rok -> lines = append-line(lines, name - ' = ' - value)
+    ! nok -> {
+        lines = append-line(lines, '; r2no: assign target not mapped')
+        lines = append-line(lines, '...')
+    }
+    ! rok -> {
+        lines = append-line(lines, '; r2no: assign value not mapped')
+        lines = append-line(lines, '...')
+    }
+    seq-out = s2
+}
+
+; emit-compound-stmt: `lhs += rhs;` → Nolang wrap 运算 + match 解包 + 回写
+emit-compound-stmt = (e json, seq i64) (lines json, seq-out i64) {
+    lines = json.new()
+    seq-out = seq
+    b = get-child-or(e, 'binary')
+    left = get-child-or(b, 'left')
+    name, nok = emit-lvalue(left)
+    right = get-child-or(b, 'right')
+    value, elines, s1, rok = emit-expr(right, seq)
+    lines = append-lines(lines, elines)
+    nok && rok -> {
+        base = compound-base-op(get-str-or(b, 'op', ''))
+        temp = 'r2no-t' - seq.to-str()
+        val = 'r2no-v' - seq.to-str()
+
+        ; P28：复合赋值也要按目标类型分流。f64/f32 的 `+=` 是 IEEE 语义（可能得 ±inf/NaN），
+        ; 不能走整数的 wrap + match 解包，否则结果变成 `?f64` 且 `#{overflow=wrap}` 对浮点无效。
+        cty, cb, ck = mono.expr-ty(left, mono.cur-owner(), mono.cur-k(), 0)
+        cty == 'f64' -> {
+            lines = append-line(lines, '')
+            lines = append-line(lines, '#{overflow=inf}')
+            lines = append-line(lines, name - ' = ' - name - ' ' - base - ' ' - value)
+            seq-out = ir.inc(s1)
+        }
+        cty != 'f64' -> {
+            lines = append-line(lines, '')
+            lines = append-line(lines, '#{overflow=wrap}')
+            lines = append-line(lines, temp - ' = ' - name - ' ' - base - ' ' - value)
+            lines = append-line(lines, val - ' = ' - temp - ': {')
+            lines = append-line(lines, '    ok -> it')
+            lines = append-line(lines, '')
+            lines = append-line(lines, '    -> 0')
+            lines = append-line(lines, '}')
+            lines = append-line(lines, name - ' = ' - val)
+            seq-out = ir.inc(s1)
+        }
+    }
+    ! nok -> {
+        lines = append-line(lines, '; r2no: compound assign target not mapped')
+        lines = append-line(lines, '...')
+    }
+    ! rok -> {
+        lines = append-line(lines, '; r2no: compound assign value not mapped')
+        lines = append-line(lines, '...')
+    }
+}
+
+; emit-while-stmt: Rust while → Nolang `(cond) { }` 循环
+; 条件内联，每次迭代重新求值；循环体按语句降级。
+emit-while-stmt = (e json, seq i64) (lines json, seq-out i64) {
+    lines = json.new()
+    seq-out = seq
+    w = get-child-or(e, 'while')
+    cond = get-child-or(w, 'cond')
+    cv, cok = emit-inline-expr(cond)
+    body = get-child-or(w, 'body')
+    blines, s2 = emit-stmts(body, seq)
+    cok -> {
+        lines = append-line(lines, '(' - cv - ') {')
+        lines = append-lines(lines, append-indented(blines))
+        lines = append-line(lines, '}')
+        seq-out = s2
+    }
+    ! cok -> {
+        lines = append-line(lines, '; r2no: while condition not mapped')
+        lines = append-line(lines, '...')
+        seq-out = s2
+    }
+}
+
+; map-receiver-range: 取 (a..b).map(...) 的 range 节点（receiver 可能带 paren 包装）
+map-receiver-range = (mc json) (rng json) {
+    rng = json.new()
+    recv0 = get-child-or(mc, 'receiver')
+    kv = recv0.obj-key(0)
+    recv1 = recv0
+    kv: {
+        ok -> {
+            k = it
+            k == 'paren' -> {
+                wrap = get-child-or(recv0, 'paren')
+                recv1 = get-child-or(wrap, 'expr')
+            }
+        }
+
+        -> _
+    }
+    rk = recv1.obj-key(0)
+    rk: {
+        ok -> {
+            rk == 'range' -> rng = get-child-or(recv1, 'range')
+        }
+
+        -> _
+    }
+}
+
+; method-of: method_call 的方法名
+method-of = (mc json) (s str) {
+    s = get-str-or(mc, 'method', '')
+}
+
+; closure-arg: 取 method_call 第 idx 个闭包实参（缺失返回空 json）
+closure-arg = (mc json, idx i64) (clo json) {
+    clo = json.new()
+    args = get-child-or(mc, 'args')
+    av = args.arr-get(idx)
+    av: {
+        ok -> {
+            arg json = it
+            clo = get-child-or(arg, 'closure')
+        }
+
+        -> _
+    }
+}
+
+; closure-input-name: 闭包第 idx 个参数名
+closure-input-name = (clo json, idx i64) (name str) {
+    name = ''
+    inputs = get-child-or(clo, 'inputs')
+    pv = inputs.arr-get(idx)
+    pv: {
+        ok -> {
+            node json = it
+            ident = get-child-or(node, 'ident')
+            name = normalize-name(get-str-or(ident, 'ident', ''))
+        }
+
+        -> _
+    }
+}
+
+; range-from-receiver: range / paren(range) / 方法链 receiver → range + ok
+; collect 的 receiver 可能是 filter(method_call)，需沿 receiver 递归找底层 range。
+range-from-receiver = (node json) (rng json, ok bool) {
+    rng = json.new()
+    ok = false
+    kv = node.obj-key(0)
+    kv: {
+        ok -> {
+            kind = it
+            kind == 'paren' -> {
+                wrap = get-child-or(node, 'paren')
+                inner = get-child-or(wrap, 'expr')
+                rng, ok = range-from-receiver(inner)
+            }
+            kind == 'method_call' -> {
+                mc2 = get-child-or(node, 'method_call')
+                rng, ok = range-from-receiver(get-child-or(mc2, 'receiver'))
+            }
+            kind == 'range' -> {
+                rng = get-child-or(node, 'range')
+                ok = get-str-or(rng, 'limits', '') != ''
+            }
+        }
+
+        -> _
+    }
+}
+
+; collect-chain: 沿 receiver 递归展开迭代器方法链，得到「执行顺序（内→外）」的
+; 阶段数组与底层 range。仅接受 map / filter / collect 阶段；其余（fold 等）返回失败。
+; 纯自递归（不引入跨函数递归环）；同时接受 method_call 内容与 tagged wrapper 两种形态。
+collect-chain = (node json) (stages json, rng json, ok bool) {
+    stages = json.new()
+    rng = json.new()
+    ok = false
+
+    ; emit-chain-collect 传入 method_call 内容本身（带 method 键），
+    ; for 迭代器传入 tagged wrapper（带 method_call 键）。两种形态都归一到 mc。
+    direct-m = get-str-or(node, 'method', '')
+    kind = ''
+    mc = json.new()
+    direct-m != '' -> {
+        kind = 'method_call'
+        mc = node
+    }
+    direct-m == '' -> {
+        kv = node.obj-key(0)
+        kv: {
+            ok -> {
+                kind = it
+                kind == 'method_call' -> mc = get-child-or(node, 'method_call')
+            }
+
+            -> _
+        }
+    }
+    kind == 'paren' -> {
+        wrap = get-child-or(node, 'paren')
+        stages, rng, ok = collect-chain(get-child-or(wrap, 'expr'))
+    }
+    kind == 'range' -> {
+        rng = get-child-or(node, 'range')
+        ok = get-str-or(rng, 'limits', '') != ''
+    }
+    kind == 'method_call' -> {
+        inner-stages, rr, rok = collect-chain(get-child-or(mc, 'receiver'))
+        stages = inner-stages
+        rng = rr
+        ok = rok
+        m = get-str-or(mc, 'method', '')
+        (m == 'map' || m == 'filter' || m == 'collect') -> stages.arr-push(mc)
+        (m != 'map' && m != 'filter' && m != 'collect') -> ok = false
+    }
+}
+
+; chain-has-method: 阶段数组是否含指定方法名
+chain-has-method = (stages json, method str) (yes bool) {
+    yes = false
+    cnt = stages.arr-len()
+    i = 0
+    (i < cnt) {
+        sv = stages.arr-get(i)
+        sv: {
+            ok -> {
+                mc json = it
+                get-str-or(mc, 'method', '') == method -> yes = true
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; emit-chain-stages: 递归内联迭代器阶段到单层循环体。
+; stages 顺序为执行顺序（内→外）；cur 为当前值变量名；
+; tail 描述末尾动作：{"for":{"name":..,"body":..}} 或 {"collect":{"result":..}}。
+emit-chain-stages = (stages json, idx i64, cur str, tail json, seq i64) (lines json, seq-out i64, ok bool) {
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    cnt = stages.arr-len()
+    idx >= cnt -> {
+        tk = tail.obj-key(0)
+        tk: {
+            ok -> {
+                tkind = it
+                tkind == 'for' -> {
+                    tn = get-child-or(tail, 'for')
+                    name = get-str-or(tn, 'name', '')
+                    body = get-child-or(tn, 'body')
+                    blines, s2 = emit-stmts(body, seq)
+                    lines = append-line(lines, name - ' = ' - cur)
+                    lines = append-lines(lines, blines)
+                    seq-out = s2
+                    ok = true
+                }
+                tkind == 'collect' -> {
+                    tn = get-child-or(tail, 'collect')
+                    result = get-str-or(tn, 'result', 'r2no-c0')
+                    lines = append-line(lines, result - '.push(' - cur - ')')
+                    ok = true
+                }
+            }
+
+            -> _
+        }
+        return
+    }
+    sv = stages.arr-get(idx)
+    sv: {
+        ok -> {
+            mc json = it
+            m = get-str-or(mc, 'method', '')
+            m == 'collect' -> {
+                rest, s2, rok = emit-chain-stages(stages, ir.inc(idx), cur, tail, seq)
+                lines = append-lines(lines, rest)
+                seq-out = s2
+                ok = rok
+            }
+            m == 'map' -> {
+                clo = closure-arg(mc, 0)
+                pname = closure-input-name(clo, 0)
+                cbody = get-child-or(clo, 'body')
+                cval, clines, s1, cok = emit-expr(cbody, seq)
+                rest, s2, rok = emit-chain-stages(stages, ir.inc(idx), cval, tail, s1)
+                header = append-line(json.new(), pname - ' = ' - cur)
+                header = append-lines(header, clines)
+                lines = append-lines(lines, header)
+                lines = append-lines(lines, rest)
+                seq-out = s2
+                ok = cok && pname != '' && rok
+            }
+            m == 'filter' -> {
+                clo = closure-arg(mc, 0)
+                pname = closure-input-name(clo, 0)
+                cbody = get-child-or(clo, 'body')
+                cval, clines, s1, cok = emit-expr(cbody, seq)
+                rest, s2, rok = emit-chain-stages(stages, ir.inc(idx), cur, tail, s1)
+                header = append-line(json.new(), pname - ' = ' - cur)
+                header = append-lines(header, clines)
+                guard-body = append-line(json.new(), '(' - cval - ') -> {')
+                guard-body = append-lines(guard-body, append-indented(rest))
+                guard-body = append-line(guard-body, '}')
+                lines = append-lines(lines, header)
+                lines = append-lines(lines, guard-body)
+                seq-out = s2
+                ok = cok && pname != '' && rok
+            }
+        }
+
+        -> _
+    }
+}
+
+; build-for-tail: 构造 for 循环的末尾动作描述 json
+build-for-tail = (name str, body json) (tail json) {
+    tail = json.new()
+    tn = json.new()
+    tn.set-str('name', name)
+    tn.set-key('body', body)
+    tail.set-key('for', tn)
+}
+
+; emit-chain-for: 含 map 的多阶段迭代器 for 循环 → 单层范围循环 + 递归内联阶段
+emit-chain-for = (e json, seq i64) (lines json, seq-out i64, ok bool) {
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    f = get-child-or(e, 'for_loop')
+    pat = get-child-or(f, 'pat')
+    ident = get-child-or(pat, 'ident')
+    name = get-str-or(ident, 'ident', '')
+    rng-expr = get-child-or(f, 'expr')
+    stages, rng, cok = collect-chain(rng-expr)
+    cnt = stages.arr-len()
+    has-map = chain-has-method(stages, 'map')
+    sv, sok = emit-inline-expr(get-child-or(rng, 'start'))
+    ev, eok = emit-inline-expr(get-child-or(rng, 'end'))
+    limits = get-str-or(rng, 'limits', '')
+    body = get-child-or(f, 'body')
+    has-map && cnt >= 2 && cok && sok && eok && name != '' && (limits == '..' || limits == '..=') -> {
+        cmp = ' > '
+        close = ')'
+        limits == '..=' -> {
+            cmp = ' >= '
+            close = ']'
+        }
+        loopvar = 'r2no-i' - seq.to-str()
+        tail = build-for-tail(name, body)
+        inner, s2, iok = emit-chain-stages(stages, 0, loopvar, tail, seq)
+        lines = append-line(lines, '(' - ev - ')' - cmp - '(' - sv - ') -> {')
+        body-lines = append-line(json.new(), loopvar - ' <- [' - sv - '..' - ev - close - ': {')
+        body-lines = append-lines(body-lines, append-indented(inner))
+        body-lines = append-line(body-lines, '}')
+        lines = append-lines(lines, append-indented(body-lines))
+        lines = append-line(lines, '}')
+        seq-out = s2
+        ok = iok
+    }
+}
+
+; emit-chain-collect: 含 map 的迭代器链 .collect() → []i64 + 单层循环 + 递归内联阶段
+emit-chain-collect = (mc json, seq i64) (value str, lines json, seq-out i64, ok bool) {
+    value = '0'
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    stages, rng, cok = collect-chain(mc)
+    has-map = chain-has-method(stages, 'map')
+    sv, sok = emit-inline-expr(get-child-or(rng, 'start'))
+    ev, eok = emit-inline-expr(get-child-or(rng, 'end'))
+    limits = get-str-or(rng, 'limits', '')
+    has-map && cok && sok && eok && (limits == '..' || limits == '..=') -> {
+        cmp = ' > '
+        close = ')'
+        limits == '..=' -> {
+            cmp = ' >= '
+            close = ']'
+        }
+        result = 'r2no-c' - seq.to-str()
+        loopvar = 'r2no-i' - seq.to-str()
+        tail = json.new()
+        tc = json.new()
+        tc.set-str('result', result)
+        tail.set-key('collect', tc)
+        inner, s2, iok = emit-chain-stages(stages, 0, loopvar, tail, seq)
+        lines = append-line(lines, result - ' []i64 = with-cap(0)')
+        lines = append-line(lines, '(' - ev - ')' - cmp - '(' - sv - ') -> {')
+        body-lines = append-line(json.new(), loopvar - ' <- [' - sv - '..' - ev - close - ': {')
+        body-lines = append-lines(body-lines, append-indented(inner))
+        body-lines = append-line(body-lines, '}')
+        lines = append-lines(lines, append-indented(body-lines))
+        lines = append-line(lines, '}')
+        value = result
+        seq-out = s2
+        ok = iok
+    }
+}
+
+; emit-filter-for: `for v in (a..b).filter(|x| cond) { body }`
+; 循环变量用闭包参数名，cond 为 one-shot guard，body 里再把模式名绑定到该变量。
+emit-filter-for = (e json, seq i64) (lines json, seq-out i64, ok bool) {
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    f = get-child-or(e, 'for_loop')
+    pat = get-child-or(f, 'pat')
+    ident = get-child-or(pat, 'ident')
+    name = normalize-name(get-str-or(ident, 'ident', ''))
+    rng-expr = get-child-or(f, 'expr')
+    mc = json.new()
+    rk = rng-expr.obj-key(0)
+    rk: {
+        ok -> {
+            rk == 'method_call' -> mc = get-child-or(rng-expr, 'method_call')
+        }
+
+        -> _
+    }
+    method-of(mc) == 'filter' -> {
+        rng, rok = range-from-receiver(get-child-or(mc, 'receiver'))
+        limits = get-str-or(rng, 'limits', '')
+        sv, sok = emit-inline-expr(get-child-or(rng, 'start'))
+        ev, eok = emit-inline-expr(get-child-or(rng, 'end'))
+        clo = closure-arg(mc, 0)
+        pname = closure-input-name(clo, 0)
+        cbody = get-child-or(clo, 'body')
+        cv, clines, s1, cok = emit-expr(cbody, seq)
+        body = get-child-or(f, 'body')
+        blines, s2 = emit-stmts(body, s1)
+        name != '' && pname != '' && rok && sok && eok && cok && (limits == '..' || limits == '..=') -> {
+            cmp = ' > '
+            close = ')'
+            limits == '..=' -> {
+                cmp = ' >= '
+                close = ']'
+            }
+            lines = append-line(lines, '(' - ev - ')' - cmp - '(' - sv - ') -> {')
+            inner = json.new()
+            inner = append-line(inner, pname - ' <- [' - sv - '..' - ev - close - ': {')
+            mid = json.new()
+            mid = append-lines(mid, clines)
+            mid = append-line(mid, '(' - cv - ') -> {')
+            guard-body = json.new()
+            guard-body = append-line(guard-body, name - ' = ' - pname)
+            guard-body = append-lines(guard-body, blines)
+            mid = append-lines(mid, append-indented(guard-body))
+            mid = append-line(mid, '}')
+            inner = append-lines(inner, append-indented(mid))
+            inner = append-line(inner, '}')
+            lines = append-lines(lines, append-indented(inner))
+            lines = append-line(lines, '}')
+            seq-out = s2
+            ok = true
+        }
+    }
+}
+
+; emit-flatmap-for: `for v in (a..b).flat_map(|x| c..d) { body }`
+; → 非空守卫 + 外层范围循环 + 内层范围循环（闭包体为 range）+ v = 内层变量 + body。
+emit-flatmap-for = (e json, seq i64) (lines json, seq-out i64, ok bool) {
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    f = get-child-or(e, 'for_loop')
+    pat = get-child-or(f, 'pat')
+    ident = get-child-or(pat, 'ident')
+    name = normalize-name(get-str-or(ident, 'ident', ''))
+    rng-expr = get-child-or(f, 'expr')
+    mc = json.new()
+    rk = rng-expr.obj-key(0)
+    rk: {
+        ok -> {
+            rk == 'method_call' -> mc = get-child-or(rng-expr, 'method_call')
+        }
+
+        -> _
+    }
+    method-of(mc) == 'flat_map' -> {
+        outer, ook = range-from-receiver(get-child-or(mc, 'receiver'))
+        clo = closure-arg(mc, 0)
+        pname = closure-input-name(clo, 0)
+        cbody = get-child-or(clo, 'body')
+        inner-rng, irok = range-from-receiver(cbody)
+        limits = get-str-or(outer, 'limits', '')
+        osv, osok = emit-inline-expr(get-child-or(outer, 'start'))
+        oev, oeok = emit-inline-expr(get-child-or(outer, 'end'))
+        isv, isok = emit-inline-expr(get-child-or(inner-rng, 'start'))
+        iev, ieok = emit-inline-expr(get-child-or(inner-rng, 'end'))
+        ilimits = get-str-or(inner-rng, 'limits', '')
+        body = get-child-or(f, 'body')
+        blines, s2 = emit-stmts(body, seq)
+        name != '' && pname != '' && ook && irok && osok && oeok && isok && ieok && (limits == '..' || limits == '..=') && (ilimits == '..' || ilimits == '..=') -> {
+            cmp = ' > '
+            close = ')'
+            limits == '..=' -> {
+                cmp = ' >= '
+                close = ']'
+            }
+            icmp = ' > '
+            iclose = ')'
+            ilimits == '..=' -> {
+                icmp = ' >= '
+                iclose = ']'
+            }
+            lines = append-line(lines, '(' - oev - ')' - cmp - '(' - osv - ') -> {')
+            outer-lines = json.new()
+            outer-lines = append-line(outer-lines, pname - ' <- [' - osv - '..' - oev - close - ': {')
+            inner-lines = json.new()
+            inner-lines = append-line(inner-lines, name - ' <- [' - isv - '..' - iev - iclose - ': {')
+            inner-lines = append-lines(inner-lines, append-indented(blines))
+            inner-lines = append-line(inner-lines, '}')
+            outer-lines = append-lines(outer-lines, append-indented(inner-lines))
+            outer-lines = append-line(outer-lines, '}')
+            lines = append-lines(lines, append-indented(outer-lines))
+            lines = append-line(lines, '}')
+            seq-out = s2
+            ok = true
+        }
+    }
+}
+
+; emit-zip-for: `for (a, b) in (a1..b1).zip(a2..b2) { body }`
+; → 单层索引循环 i <- [0..len)，a = a1 + i，b = a2 + i（两 range 等长）。
+; 边界为简单表达式；长度取第一段的 (end - start)。
+emit-zip-for = (e json, seq i64) (lines json, seq-out i64, ok bool) {
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    f = get-child-or(e, 'for_loop')
+    pat = get-child-or(f, 'pat')
+    tuple = get-child-or(pat, 'tuple')
+    elems = get-child-or(tuple, 'elems')
+    e0 = elems.arr-get(0)
+    e1 = elems.arr-get(1)
+
+    ; 解析 tuple 的两个绑定名
+    name-a = ''
+    name-b = ''
+    e0: {
+        ok -> {
+            na = get-child-or(it, 'ident')
+            name-a = normalize-name(get-str-or(na, 'ident', ''))
+        }
+
+        -> _
+    }
+    e1: {
+        ok -> {
+            nb = get-child-or(it, 'ident')
+            name-b = normalize-name(get-str-or(nb, 'ident', ''))
+        }
+
+        -> _
+    }
+    rng-expr = get-child-or(f, 'expr')
+    mc = json.new()
+    rk = rng-expr.obj-key(0)
+    rk: {
+        ok -> {
+            rk == 'method_call' -> mc = get-child-or(rng-expr, 'method_call')
+        }
+
+        -> _
+    }
+    method-of(mc) == 'zip' -> {
+        r1, r1ok = range-from-receiver(get-child-or(mc, 'receiver'))
+        args = get-child-or(mc, 'args')
+        a0 = args.arr-get(0)
+        r2 = json.new()
+        r2ok = false
+        a0: {
+            ok -> {
+                r2, r2ok = range-from-receiver(it)
+            }
+
+            -> _
+        }
+
+        ; 两段 range 起始与长度
+        s1, s1ok = emit-inline-expr(get-child-or(r1, 'start'))
+        e1v, e1ok = emit-inline-expr(get-child-or(r1, 'end'))
+        s2, s2ok = emit-inline-expr(get-child-or(r2, 'start'))
+        e2v, e2ok = emit-inline-expr(get-child-or(r2, 'end'))
+        body = get-child-or(f, 'body')
+        blines, sb = emit-stmts(body, seq)
+        name-a != '' && name-b != '' && r1ok && r2ok && s1ok && e1ok && s2ok && e2ok -> {
+            idx = 'r2no-i' - seq.to-str()
+
+            ; 长度守卫：两段 range 等长（fixture 约束）
+            lines = append-line(lines, '(' - e1v - ' - ' - s1 - ')' - ' > 0 -> {')
+            inner = json.new()
+            inner = append-line(inner, idx - ' <- [0..' - e1v - ' - ' - s1 - '): {')
+            bind = json.new()
+            ta = 'r2no-tz' - seq.to-str() - 'a'
+            tb = 'r2no-tz' - seq.to-str() - 'b'
+            va = 'r2no-vz' - seq.to-str() - 'a'
+            vb = 'r2no-vz' - seq.to-str() - 'b'
+            bind = append-line(bind, '')
+            bind = append-line(bind, '#{overflow=wrap}')
+            bind = append-line(bind, ta - ' = ' - s1 - ' + ' - idx)
+            bind = append-line(bind, va - ' = ' - ta - ': {')
+            bind = append-line(bind, '    ok -> it')
+            bind = append-line(bind, '')
+            bind = append-line(bind, '    -> 0')
+            bind = append-line(bind, '}')
+            bind = append-line(bind, name-a - ' = ' - va)
+            bind = append-line(bind, '')
+            bind = append-line(bind, '#{overflow=wrap}')
+            bind = append-line(bind, tb - ' = ' - s2 - ' + ' - idx)
+            bind = append-line(bind, vb - ' = ' - tb - ': {')
+            bind = append-line(bind, '    ok -> it')
+            bind = append-line(bind, '')
+            bind = append-line(bind, '    -> 0')
+            bind = append-line(bind, '}')
+            bind = append-line(bind, name-b - ' = ' - vb)
+            bind = append-lines(bind, blines)
+            inner = append-lines(inner, append-indented(bind))
+            inner = append-line(inner, '}')
+            lines = append-lines(lines, append-indented(inner))
+            lines = append-line(lines, '}')
+            seq-out = sb
+            ok = true
+        }
+    }
+}
+
+; emit-fold-expr: `(a..b).fold(init, |acc, x| expr)` → 临时累加器 + 范围循环
+emit-fold-expr = (mc json, seq i64) (value str, lines json, seq-out i64, ok bool) {
+    value = '0'
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    rng, rok = range-from-receiver(get-child-or(mc, 'receiver'))
+    limits = get-str-or(rng, 'limits', '')
+    sv, sok = emit-inline-expr(get-child-or(rng, 'start'))
+    ev, eok = emit-inline-expr(get-child-or(rng, 'end'))
+    args = get-child-or(mc, 'args')
+    init-node = args.arr-get(0)
+    init-val = '0'
+    ilines = json.new()
+    iok = false
+    init-node: {
+        ok -> {
+            node json = it
+            init-val, ilines, _, iok = emit-expr(node, seq)
+        }
+
+        -> _
+    }
+    clo = closure-arg(mc, 1)
+    acc-name = closure-input-name(clo, 0)
+    elem-name = closure-input-name(clo, 1)
+    cbody = get-child-or(clo, 'body')
+    cval, clines, s2, cok = emit-expr(cbody, seq)
+    acc-temp = 'r2no-a' - seq.to-str()
+    cmp = ' > '
+    close = ')'
+    limits == '..=' -> {
+        cmp = ' >= '
+        close = ']'
+    }
+    lines = append-lines(lines, ilines)
+    lines = append-line(lines, acc-temp - ' = ' - init-val)
+    lines = append-line(lines, '(' - ev - ')' - cmp - '(' - sv - ') -> {')
+    inner = json.new()
+    inner = append-line(inner, elem-name - ' <- [' - sv - '..' - ev - close - ': {')
+    mid = json.new()
+    mid = append-line(mid, acc-name - ' = ' - acc-temp)
+    mid = append-lines(mid, clines)
+    mid = append-line(mid, acc-temp - ' = ' - cval)
+    inner = append-lines(inner, append-indented(mid))
+    inner = append-line(inner, '}')
+    lines = append-lines(lines, append-indented(inner))
+    lines = append-line(lines, '}')
+    value = acc-temp
+    seq-out = s2
+    ok = rok && sok && eok && iok && cok && acc-name != '' && elem-name != '' && (limits == '..' || limits == '..=')
+}
+
+; emit-collect-expr: `((a..b).filter(|x| cond)).collect()` → []i64 + push 循环
+; 仅支持 range（可经一层 filter）collect 到 []i64；其他接收者保留显式占位。
+emit-collect-expr = (mc json, seq i64) (value str, lines json, seq-out i64, ok bool) {
+    value = '0'
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    recv = get-child-or(mc, 'receiver')
+    filter-mc = json.new()
+    has-filter = false
+    rk = recv.obj-key(0)
+    rk: {
+        ok -> {
+            rk == 'method_call' -> {
+                candidate = get-child-or(recv, 'method_call')
+                method-of(candidate) == 'filter' -> {
+                    filter-mc = candidate
+                    has-filter = true
+                }
+            }
+        }
+
+        -> _
+    }
+    src = recv
+    has-filter -> src = get-child-or(filter-mc, 'receiver')
+    rng, rok = range-from-receiver(src)
+    limits = get-str-or(rng, 'limits', '')
+    sv, sok = emit-inline-expr(get-child-or(rng, 'start'))
+    ev, eok = emit-inline-expr(get-child-or(rng, 'end'))
+    clo = json.new()
+    has-filter -> clo = closure-arg(filter-mc, 0)
+    pname = 'r2no-i' - seq.to-str()
+    has-filter -> pname = closure-input-name(clo, 0)
+    cval = ''
+    clines = json.new()
+    s1 = seq
+    cok = true
+    has-filter -> {
+        cbody = get-child-or(clo, 'body')
+        cval, clines, s1, cok = emit-expr(cbody, seq)
+    }
+    result = 'r2no-c' - seq.to-str()
+    cmp = ' > '
+    close = ')'
+    limits == '..=' -> {
+        cmp = ' >= '
+        close = ']'
+    }
+    lines = append-line(lines, result - ' []i64 = with-cap(0)')
+    lines = append-line(lines, '(' - ev - ')' - cmp - '(' - sv - ') -> {')
+    inner = json.new()
+    inner = append-line(inner, pname - ' <- [' - sv - '..' - ev - close - ': {')
+    mid = json.new()
+    has-filter -> {
+        mid = append-lines(mid, clines)
+        mid = append-line(mid, '(' - cval - ') -> {')
+        hit = json.new()
+        hit = append-line(hit, result - '.push(' - pname - ')')
+        mid = append-lines(mid, append-indented(hit))
+        mid = append-line(mid, '}')
+    }
+    ! has-filter -> mid = append-line(mid, result - '.push(' - pname - ')')
+    inner = append-lines(inner, append-indented(mid))
+    inner = append-line(inner, '}')
+    lines = append-lines(lines, append-indented(inner))
+    lines = append-line(lines, '}')
+    value = result
+    seq-out = s1
+    ok = rok && sok && eok && cok && pname != '' && (limits == '..' || limits == '..=')
+}
+
+; emit-map-for: `for v in (a..b).map(|x| expr)` → 范围循环 + 闭包体内联
+; 循环变量 v 先作为 x 的源值，绑定 x=v 后内联闭包体并把结果写回 v，再执行原循环体。
+emit-map-for = (e json, seq i64) (lines json, seq-out i64, ok bool) {
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    f = get-child-or(e, 'for_loop')
+    pat = get-child-or(f, 'pat')
+    ident = get-child-or(pat, 'ident')
+    name = get-str-or(ident, 'ident', '')
+    rng-expr = get-child-or(f, 'expr')
+    ek = rng-expr.obj-key(0)
+    mc = json.new()
+    ek: {
+        ok -> {
+            ek == 'method_call' -> {
+                mc = get-child-or(rng-expr, 'method_call')
+            }
+        }
+
+        -> _
+    }
+    get-str-or(mc, 'method', '') == 'map' -> {
+        rng = map-receiver-range(mc)
+        limits = get-str-or(rng, 'limits', '')
+        sv, sok = emit-inline-expr(get-child-or(rng, 'start'))
+        ev, eok = emit-inline-expr(get-child-or(rng, 'end'))
+        args = get-child-or(mc, 'args')
+        cv0 = args.arr-get(0)
+        clo = json.new()
+        cv0: {
+            ok -> {
+                cn json = it
+                clo = get-child-or(cn, 'closure')
+            }
+
+            -> _
+        }
+        cin = get-child-or(clo, 'inputs')
+        pv = cin.arr-get(0)
+        pident = json.new()
+        pv: {
+            ok -> {
+                pi json = it
+                pident = get-child-or(pi, 'ident')
+            }
+
+            -> _
+        }
+        pname = normalize-name(get-str-or(pident, 'ident', ''))
+        cbody = get-child-or(clo, 'body')
+        cval, clines, s1, cok = emit-expr(cbody, seq)
+        body = get-child-or(f, 'body')
+        blines, s2 = emit-stmts(body, s1)
+        name != '' && pname != '' && sok && eok && cok && (limits == '..' || limits == '..=') -> {
+            cmp = ' > '
+            close = ')'
+            limits == '..=' -> {
+                cmp = ' >= '
+                close = ']'
+            }
+            lines = append-line(lines, '(' - ev - ')' - cmp - '(' - sv - ') -> {')
+            inner = json.new()
+            inner = append-line(inner, pname - ' <- [' - sv - '..' - ev - close - ': {')
+            mid = json.new()
+            mid = append-lines(mid, clines)
+            mid = append-line(mid, name - ' = ' - cval)
+            mid = append-lines(mid, blines)
+            inner = append-lines(inner, append-indented(mid))
+            inner = append-line(inner, '}')
+            lines = append-lines(lines, append-indented(inner))
+            lines = append-line(lines, '}')
+            seq-out = s2
+            ok = true
+        }
+    }
+}
+
+; emit-for-stmt: Rust `for i in start..end` → 非空守卫 + Nolang 范围循环
+; 半开 `a..b` 映射 `[a..b)`，闭 `a..=b` 映射 `[a..b]`；
+; map / filter 迭代器先走专用降级，失败再回退普通 range。
+emit-for-stmt = (e json, seq i64) (lines json, seq-out i64) {
+    lines = json.new()
+    seq-out = seq
+    clines, cs2, cok = emit-chain-for(e, seq)
+    cok -> {
+        lines = clines
+        seq-out = cs2
+        return
+    }
+    mlines, ms2, mok = emit-map-for(e, seq)
+    mok -> {
+        lines = mlines
+        seq-out = ms2
+        return
+    }
+    flines, fs2, fok = emit-filter-for(e, seq)
+    fok -> {
+        lines = flines
+        seq-out = fs2
+        return
+    }
+    flatlines, flats2, flatok = emit-flatmap-for(e, seq)
+    flatok -> {
+        lines = flatlines
+        seq-out = flats2
+        return
+    }
+    zlines, zs2, zok = emit-zip-for(e, seq)
+    zok -> {
+        lines = zlines
+        seq-out = zs2
+        return
+    }
+    f = get-child-or(e, 'for_loop')
+    pat = get-child-or(f, 'pat')
+    ident = get-child-or(pat, 'ident')
+    name = get-str-or(ident, 'ident', '')
+    rng-expr = get-child-or(f, 'expr')
+    rng = get-child-or(rng-expr, 'range')
+    limits = get-str-or(rng, 'limits', '')
+    start-node = get-child-or(rng, 'start')
+    end-node = get-child-or(rng, 'end')
+    sv, sok = emit-inline-expr(start-node)
+    ev, eok = emit-inline-expr(end-node)
+    body = get-child-or(f, 'body')
+
+    ; P28：range 的循环变量是 i64（limits 决定边界比较方向，元素恒为整数）。
+    ; 必须先登记：否则体内 `(i as f64) / 4.0` 的 cast 源类型未知、被当作同型透传，
+    ; 整个除法也退回整数 wrap 路径。
+    name != '' -> mono.put-local(name, 'i64', mono.cur-owner(), mono.cur-k())
+    blines, s2 = emit-stmts(body, seq)
+    ok = false
+    name != '' && sok && eok && (limits == '..' || limits == '..=') -> ok = true
+    ok -> {
+        cmp = ' > '
+        close = ')'
+        limits == '..=' -> {
+            cmp = ' >= '
+            close = ']'
+        }
+        lines = append-line(lines, '(' - ev - ')' - cmp - '(' - sv - ') -> {')
+        inner = json.new()
+        inner = append-line(inner, name - ' <- [' - sv - '..' - ev - close - ': {')
+        inner = append-lines(inner, append-indented(blines))
+        inner = append-line(inner, '}')
+        lines = append-lines(lines, append-indented(inner))
+        lines = append-line(lines, '}')
+        seq-out = s2
+    }
+    ! ok -> {
+        lines = append-line(lines, '')
+        lines = append-line(lines, '; r2no: for loop not mapped')
+        lines = append-line(lines, '...')
+        seq-out = s2
+    }
+}
+
+; emit-if-expr: Rust if 表达式 → 先取 else 值再用 one-shot guard 覆盖 then 值
+; 不用三元：实测三元结果参与后续 wrap 运算时 match 解包会走 fallback，guard 赋值正常。
+emit-if-expr = (node json, seq i64) (value str, lines json, seq-out i64, ok bool) {
+    value = '0'
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    inode = get-child-or(node, 'if')
+    cond = get-child-or(inode, 'cond')
+    cv, clines, s1, cok = emit-expr(cond, seq)
+    then-stmts = get-child-or(inode, 'then_branch')
+    tv, tlines, s2, tok = emit-last-expr(then-stmts, s1)
+    else-node = get-child-or(inode, 'else_branch')
+    else-block = get-child-or(else-node, 'block')
+    else-stmts = get-child-or(else-block, 'stmts')
+    ev, elines, s3, eok = emit-last-expr(else-stmts, s2)
+    lines = append-lines(clines, tlines)
+    lines = append-lines(lines, elines)
+    cok && tok && eok -> {
+        value = 'r2no-v' - s3.to-str()
+        lines = append-line(lines, value - ' = ' - ev)
+        lines = append-line(lines, cv - ' -> {')
+        lines = append-line(lines, '    ' - value - ' = ' - tv)
+        lines = append-line(lines, '}')
+        ok = true
+        seq-out = ir.inc(s3)
+    }
+}
+
+; emit-call-expr: Rust `f(a, b)` → Nolang `f(a, b)`
+; func 必须是 path（符号表尚未引入闭包/函数指针）；参数逐个递归 emit-expr，
+; 参数若含算术则返回前置行，调用本身再无额外临时变量。
+emit-call-expr = (node json, seq i64) (value str, lines json, seq-out i64, ok bool) {
+    value = '0'
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    c = get-child-or(node, 'call')
+    func = get-child-or(c, 'func')
+    fk = func.obj-key(0)
+    fk: {
+        ok -> {
+            fkind = it
+            fkind == 'path' -> {
+                fname, nok = emit-path(func)
+
+                ; P22: 泛型 struct 关联函数 `Wrapper::new(args)` → wrapper-i64.new(args)
+                margs = get-child-or(c, 'args')
+                sname = mono.struct-name-of(func)
+                sname != '' -> {
+                    segs = get-child-or(get-child-or(func, 'path'), 'segments')
+                    sv = segs.arr-get(1)
+                    sv: {
+                        ok -> {
+                            seg json = it
+                            mname = normalize-name(get-str-or(seg, 'ident', ''))
+                            inst = mono.struct-call-name(sname, mname, margs)
+                            fname = ''
+                            fname.push-str(inst)
+                            fname.push-str('.')
+                            fname.push-str(mname)
+                        }
+
+                        -> _
+                    }
+                }
+
+                ; P19/P20/P21: 泛型函数调用点按单态实例改名 identity → identity-i64
+                sname == '' -> {
+                    msuf = mono.call-suffix(fname, margs)
+                    msuf != '' -> fname.push-str(msuf)
+                }
+                clo-node = closure-get(fname)
+                clo-node.obj-len() > 0 -> {
+                    clo = get-child-or(clo-node, 'closure')
+                    cin = get-child-or(clo, 'inputs')
+                    cv = cin.arr-get(0)
+                    pident = json.new()
+                    cv: {
+                        ok -> {
+                            ci json = it
+                            pident = get-child-or(ci, 'ident')
+                        }
+
+                        -> _
+                    }
+                    pname = normalize-name(get-str-or(pident, 'ident', 'arg'))
+                    cargs = get-child-or(c, 'args')
+                    av0 = cargs.arr-get(0)
+                    anode = json.new()
+                    av0: {
+                        ok -> anode = it
+
+                        -> _
+                    }
+                    atext, alines, s1, aok = emit-expr(anode, seq)
+                    lines = append-lines(lines, alines)
+                    lines = append-line(lines, pname - ' = ' - atext)
+                    cbody = get-child-or(clo, 'body')
+                    bval, blines, s2, bok = emit-expr(cbody, s1)
+                    lines = append-lines(lines, blines)
+                    aok && bok -> {
+                        value = bval
+                        ok = true
+                        seq-out = s2
+                    }
+                }
+                clo-node.obj-len() == 0 -> {
+                    args = get-child-or(c, 'args')
+                    cnt = args.arr-len()
+                    av str = ''
+                    all-ok bool = nok
+                    s i64 = seq
+                    i = 0
+                    (i < cnt) {
+                        elem = args.arr-get(i)
+                        elem: {
+                            ok -> {
+                                arg-node json = it
+                                atext, al, s2, aok = emit-expr(arg-node, s)
+                                lines = append-lines(lines, al)
+                                ! aok -> all-ok = false
+                                i > 0 -> av.push-str(', ')
+                                av.push-str(atext)
+                                s = s2
+                            }
+
+                            -> all-ok = false
+                        }
+                        i = ir.inc(i)
+                    }
+                    all-ok -> {
+                        value = fname - '(' - av - ')'
+                        ok = true
+                        seq-out = s
+                    }
+                }
+            }
+        }
+
+        -> _
+    }
+}
+
+; emit-struct-lit-expr: Rust `T { f: v, ... }` → Nolang 多行 struct 字面量
+; 用临时绑定承载多行字面量，前置行数组逐行保存，append-indented 才能在
+; if/while 嵌套里保持正确缩进；fmt 稳态形式是 `T{` / `    f: v` / `}`。
+; bind-name 非空时直接绑定到该名（let 初始化场景）：避免 `tmp = T{..}; name = tmp`
+; 的别名赋值——实测当前编译器对别名后再读 name.field 做二元运算会读到 0。
+emit-struct-lit-expr = (node json, seq i64, bind-name str) (value str, lines json, seq-out i64, ok bool) {
+    value = 'r2no-s' - seq.to-str()
+    bind-name != '' -> value = bind-name
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    s = get-child-or(node, 'struct')
+    tname, tok = emit-path(s)
+    fields = get-child-or(s, 'fields')
+    lit-name = mono.struct-lit-name(s, fields)
+    lit-name != '' -> tname = lit-name
+    cnt = fields.arr-len()
+    tok && cnt > 0 -> {
+        pre = json.new()
+        flines = json.new()
+        all-ok = true
+        cur = seq
+        i = 0
+        (i < cnt) {
+            fv = fields.arr-get(i)
+            fv: {
+                ok -> {
+                    field json = it
+                    fname = normalize-name(get-str-or(field, 'ident', ''))
+                    fv-node = get-child-or(field, 'expr')
+                    ftext, elines, s2, fok = emit-expr(fv-node, cur)
+                    pre = append-lines(pre, elines)
+                    fname != '' && fok -> flines = append-line(flines, '    ' - fname - ': ' - ftext)
+                    fname == '' || ! fok -> all-ok = false
+                    cur = s2
+                }
+
+                -> all-ok = false
+            }
+            i = ir.inc(i)
+        }
+        all-ok -> {
+            lines = append-lines(lines, pre)
+            lines = append-line(lines, value - ' = ' - tname - '{')
+            lines = append-lines(lines, flines)
+            lines = append-line(lines, '}')
+            ok = true
+            seq-out = ir.inc(cur)
+        }
+    }
+}
+
+; emit-method-call-expr: Rust `recv.method(a, b)` → Nolang `recv.method(a, b)`
+; receiver 递归走 emit-expr，因此 `c.n.twice()` 这类字段接收者也能降级；
+; 参数里含算术时保留 emit-expr 产出的前置行。
+emit-method-call-expr = (node json, seq i64) (value str, lines json, seq-out i64, ok bool) {
+    value = ''
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    mc = get-child-or(node, 'method_call')
+    recv = get-child-or(mc, 'receiver')
+    rv, rl, s1, rok = emit-expr(recv, seq)
+    method = normalize-name(get-str-or(mc, 'method', ''))
+    args = get-child-or(mc, 'args')
+    cnt = args.arr-len()
+    av = ''
+    all-ok = rok && method != ''
+    s = s1
+    i = 0
+    (i < cnt) {
+        elem = args.arr-get(i)
+        elem: {
+            ok -> {
+                arg-node json = it
+                atext, al, s2, aok = emit-expr(arg-node, s)
+                lines = append-lines(lines, al)
+                ! aok -> all-ok = false
+                i > 0 -> av.push-str(', ')
+                av.push-str(atext)
+                s = s2
+            }
+
+            -> all-ok = false
+        }
+        i = ir.inc(i)
+    }
+    all-ok -> {
+        lines = append-lines(rl, lines)
+        value = rv - '.' - method - '(' - av - ')'
+        ok = true
+        seq-out = s
+    }
+}
+
+; emit-expr: 表达式降级为 (值表达式, 前置行数组, 下一临时序号, 是否支持)
+emit-expr = (node json, seq i64) (value str, lines json, seq-out i64, ok bool) {
+    value = '0'
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    kv = node.obj-key(0)
+    kv: {
+        ok -> {
+            kind = it
+            kind == 'path' -> {
+                value, ok = emit-path(node)
+                ok && is-variant-path(node) -> value = value - '()'
+            }
+            kind == 'field' -> {
+                value, ok = emit-lvalue(node)
+            }
+            kind == 'lit' -> {
+                lit = get-child-or(node, 'lit')
+                lk = lit.obj-key(0)
+                lk: {
+                    ok -> {
+                        lkind = it
+                        lkind == 'int' -> {
+                            value = get-str-or(lit, 'int', '0')
+                            ok = true
+                        }
+                        lkind == 'float' -> {
+                            value = get-str-or(lit, 'float', '0.0')
+                            ok = true
+                        }
+                        lkind == 'str' -> {
+                            value = quote-str(get-str-or(lit, 'str', ''))
+                            ok = true
+                        }
+                    }
+
+                    -> _
+                }
+            }
+            kind == 'if' -> {
+                value, lines, seq-out, ok = emit-if-expr(node, seq)
+            }
+            kind == 'call' -> {
+                value, lines, seq-out, ok = emit-call-expr(node, seq)
+            }
+            kind == 'method_call' -> {
+                inner-mc = get-child-or(node, 'method_call')
+                mname = method-of(inner-mc)
+                mname == 'fold' -> {
+                    value, lines, seq-out, ok = emit-fold-expr(inner-mc, seq)
+                    ! ok -> {
+                        lines = append-line(lines, '')
+                        lines = append-line(lines, '; r2no: iterator fold not mapped')
+                        lines = append-line(lines, '...')
+                    }
+                }
+                mname == 'collect' -> {
+                    value, lines, seq-out, ok = emit-chain-collect(inner-mc, seq)
+                    ! ok -> {
+                        value, lines, seq-out, ok = emit-collect-expr(inner-mc, seq)
+                    }
+                    ! ok -> {
+                        lines = append-line(lines, '')
+                        lines = append-line(lines, '; r2no: iterator collect not mapped')
+                        lines = append-line(lines, '...')
+                    }
+                }
+                mname != 'fold' && mname != 'collect' -> {
+                    value, lines, seq-out, ok = emit-method-call-expr(node, seq)
+                }
+            }
+            kind == 'struct' -> {
+                value, lines, seq-out, ok = emit-struct-lit-expr(node, seq, '')
+            }
+            kind == 'group' || kind == 'paren' -> {
+                wrapper = get-child-or(node, kind)
+                inner = get-child-or(wrapper, 'expr')
+                value, lines, seq-out, ok = emit-expr(inner, seq)
+            }
+            kind == 'binary' -> {
+                b = get-child-or(node, 'binary')
+                op = get-str-or(b, 'op', '')
+                sop = op-map(op)
+                sop != '' -> {
+                    left = get-child-or(b, 'left')
+                    right = get-child-or(b, 'right')
+                    lv, ll, s1, lok = emit-expr(left, seq)
+                    rv, rl, s2, rok = emit-expr(right, s1)
+                    lines = append-lines(ll, rl)
+                    lok && rok -> {
+
+                        ; 嵌套二元表达式必须用左右子树之后的序号，避免外层覆盖内层临时名。
+                        temp = 'r2no-t' - s2.to-str()
+                        val = 'r2no-v' - s2.to-str()
+                        is-cmp-op(op) -> {
+                            lines = append-line(lines, val - ' = ' - lv - ' ' - sop - ' ' - rv)
+                            value = val
+                            ok = true
+                            seq-out = ir.inc(s2)
+                        }
+                        ! is-cmp-op(op) -> {
+
+                            ; f64 走 IEEE 语义：Nolang 的浮点运算默认按 IEEE-754 产生
+                            ; ±inf / NaN，但 `no vet --strict` 要求每条浮点算术显式声明
+                            ; 溢出行为，故在此发 `#{overflow=inf}`（= Rust 的 f64 语义，
+                            ; 结果仍是普通 f64，不产生 option）。整数走 wrap + match。
+                            bty, bb, bk = mono.expr-ty(node, mono.cur-owner(), mono.cur-k(), 0)
+                            bty == 'f64' -> {
+                                lines = append-line(lines, '')
+                                lines = append-line(lines, '#{overflow=inf}')
+                                lines = append-line(lines, val - ' = ' - lv - ' ' - sop - ' ' - rv)
+                                value = val
+                                ok = true
+                                seq-out = ir.inc(s2)
+                            }
+                            bty != 'f64' -> {
+                                lines = append-line(lines, '')
+                                lines = append-line(lines, '#{overflow=wrap}')
+                                lines = append-line(lines, temp - ' = ' - lv - ' ' - sop - ' ' - rv)
+                                lines = append-line(lines, val - ' = ' - temp - ': {')
+                                lines = append-line(lines, '    ok -> it')
+                                lines = append-line(lines, '')
+                                lines = append-line(lines, '    -> 0')
+                                lines = append-line(lines, '}')
+                                value = val
+                                ok = true
+                                seq-out = ir.inc(s2)
+                            }
+                        }
+                    }
+                }
+            }
+
+            ; P25：一元运算。- / ! 直接透传（加括号避免与成员访问/后缀粘连），* / & 退化为自身
+            kind == 'unary' -> {
+                u = get-child-or(node, 'unary')
+                op = get-str-or(u, 'op', '')
+                iv, il, s1, iok = emit-expr(get-child-or(u, 'expr'), seq)
+                lines = append-lines(lines, il)
+                iok -> {
+                    op == '*' || op == '&' -> {
+                        value = iv
+                        ok = true
+                        seq-out = s1
+                    }
+                    op == '-' || op == '!' -> {
+                        value = op - '(' - iv - ')'
+                        ok = true
+                        seq-out = s1
+                    }
+                }
+            }
+
+            ; P25：`x as T`。源类型用 mono.expr-ty 推断，同类型透传，数值互转走 to-f64/to-i64
+            kind == 'cast' -> {
+                cst = get-child-or(node, 'cast')
+                inner = get-child-or(cst, 'expr')
+                tgt = mono.scalar-ty(mono.path-ident(get-child-or(cst, 'ty')))
+                iv, il, s1, iok = emit-expr(inner, seq)
+                lines = append-lines(lines, il)
+                iok && tgt != '' -> {
+                    src, sb, sk = mono.expr-ty(inner, mono.cur-owner(), mono.cur-k(), 0)
+                    conv = ''
+                    tgt == 'f64' && src == 'i64' -> conv = '.to-f64()'
+                    tgt == 'i64' && src == 'f64' -> conv = '.to-i64()'
+                    tgt == 'str' && src == 'i64' -> conv = '.to-str()'
+                    tgt == 'str' && src == 'f64' -> conv = '.to-str()'
+                    value = iv
+                    ok = true
+                    seq-out = s1
+                    conv != '' -> value.push-str(conv)
+                    src != '' && src != tgt && conv == '' -> ok = false
+                }
+            }
+        }
+
+        -> _
+    }
+}
+
+; emit-tuple-literal: `let t = (e0, e1, ...)` —— Nolang 无元组，不生成容器，
+; 逐个发射元素值并登记为 t 的元素；后续 `t.0` / `let (x, y) = t` 直接取元素值。
+emit-tuple-literal = (node json, seq i64, name str) (lines json, seq-out i64, ok bool) {
+    lines = json.new()
+    seq-out = seq
+    ok = true
+    elems = mono.expr-elems(node)
+    n = elems.arr-len()
+    vals = json.new()
+    i = 0
+    (i < n) {
+        ev = elems.arr-get(i)
+        ev: {
+            ok -> {
+                e json = it
+                value, elines, s2, eok = emit-expr(e, seq-out)
+                lines = append-lines(lines, elines)
+                seq-out = s2
+                eok -> vals.arr-push-str(value)
+                ! eok -> ok = false
+            }
+
+            err -> ok = false
+
+            nil -> ok = false
+        }
+        i = ir.inc(i)
+    }
+    n == 0 -> ok = false
+    ok -> mono.tuple-set(name, vals)
+}
+
+; tuple-needs-bridge: 多返回值元素里是否存在非 i64 的类型
+; （f64 / str 等：vet 的 declared 表不认多重赋值目标，直接参与运算会被
+;   保守判成整数溢出，故需要一次带类型的桥接声明把类型固化）
+tuple-needs-bridge = (callee str, n i64) (yes bool) {
+    yes = false
+    i = 0
+    (i < n) {
+        t = mono.ret-tuple-ty(callee, i)
+        t != '' && t != 'i64' -> yes = true
+        i = ir.inc(i)
+    }
+}
+
+; bridge-name: 多返回值落地的临时名 r2no-b<i>
+bridge-name = (i i64) (s str) {
+    s = ''
+    s.push-str('r2no-b')
+    s.push-str(i.to-str())
+}
+
+; bridge-lines: `x f64 = r2no-b0` 形式的桥接声明（逐元素）
+bridge-lines = (elems json, callee str, en i64) (lines json) {
+    lines = json.new()
+    i = 0
+    (i < en) {
+        nm = mono.pat-ident-at(elems, i)
+        ty = mono.ret-tuple-ty(callee, i)
+        nm != '' && ty != '' -> {
+            line = ''
+            line.push-str(normalize-name(nm))
+            line.push-str(' ')
+            line.push-str(ty)
+            line.push-str(' = ')
+            line.push-str(bridge-name(i))
+            lines = append-line(lines, line)
+        }
+        i = ir.inc(i)
+    }
+}
+
+; emit-call-tuple-let: `let t = f(...)`（f 返回元组）→ `t_0, t_1 = f(...)`，
+; 并把 t_0 / t_1 登记为 t 的元组元素，后续 `t.0` / `let (x, y) = t` 直接可用。
+emit-call-tuple-let = (node json, seq i64, name str) (lines json, seq-out i64, ok bool) {
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    callee = mono.call-fn-name(node)
+    n = mono.ret-tuple-count(callee)
+    n > 0 -> {
+        vals = json.new()
+        bridge = tuple-needs-bridge(callee, n)
+        lhs = ''
+        i = 0
+        (i < n) {
+            vn = elem-name(name, i)
+            vals.arr-push-str(vn)
+            i > 0 -> lhs.push-str(', ')
+            bridge -> lhs.push-str(bridge-name(i))
+            ! bridge -> lhs.push-str(vn)
+            i = ir.inc(i)
+        }
+        value, elines, s2, eok = emit-expr(node, seq)
+        lines = append-lines(lines, elines)
+        seq-out = s2
+        ok = eok
+        eok -> {
+            assign = ''
+            assign.push-str(lhs)
+            assign.push-str(' = ')
+            assign.push-str(value)
+            lines = append-line(lines, assign)
+            bridge -> {
+                i = 0
+                (i < n) {
+                    bind = ''
+                    bind.push-str(elem-name(name, i))
+                    bind.push-str(' ')
+                    bind.push-str(mono.ret-tuple-ty(callee, i))
+                    bind.push-str(' = ')
+                    bind.push-str(bridge-name(i))
+                    lines = append-line(lines, bind)
+                    i = ir.inc(i)
+                }
+            }
+            mono.tuple-set(name, vals)
+            mono.note-call-tuple-here(name, node)
+            i = 0
+            (i < n) {
+                mono.note-local-ty(elem-name(name, i), mono.ret-tuple-ty(callee, i))
+                i = ir.inc(i)
+            }
+        }
+    }
+}
+
+; elem-name: 元组元素变量名 base-<i>（`t-0` 对应 Rust 的 `t.0`；带下划线会被
+; nolang-lint 的命名规则判错，故用中划线）
+elem-name = (base str, i i64) (s str) {
+    s = ''
+    s.push-str(base)
+    s.push-str('-')
+    s.push-str(i.to-str())
+}
+
+; 等价于在 Rust 侧「直接定义 x、y」。初值可为元组字面量或已登记的元组变量。
+emit-tuple-destructure = (l json, elems json, en i64, seq i64) (lines json, seq-out i64, ok bool) {
+    lines = json.new()
+    seq-out = seq
+    ok = true
+    init = get-child-or(l, 'init')
+    iexpr = get-child-or(init, 'expr')
+    ikind = mono.node-kind(iexpr)
+    ikind == 'tuple' -> {
+        src = mono.expr-elems(iexpr)
+        sn = src.arr-len()
+        sn == en -> {
+            i = 0
+            (i < en) {
+                ev = src.arr-get(i)
+                ev: {
+                    ok -> {
+                        e json = it
+                        value, elines, s2, eok = emit-expr(e, seq-out)
+                        lines = append-lines(lines, elines)
+                        seq-out = s2
+                        nm = mono.pat-ident-at(elems, i)
+                        eok && nm != '' -> {
+                            lines = append-line(lines, normalize-name(nm) - ' = ' - value)
+                            mono.note-local(nm, e)
+                        }
+                        eok && nm == '' -> ok = false
+                        ! eok -> ok = false
+                    }
+
+                    err -> ok = false
+
+                    nil -> ok = false
+                }
+                i = ir.inc(i)
+            }
+        }
+        sn != en -> ok = false
+    }
+    ikind == 'path' -> {
+        tname = mono.path-ident(iexpr)
+        tn = mono.tuple-len(tname)
+        tn == en -> {
+            i = 0
+            (i < en) {
+                nm = mono.pat-ident-at(elems, i)
+                tv = mono.tuple-at(tname, i)
+                nm != '' && tv != '' -> {
+                    lines = append-line(lines, normalize-name(nm) - ' = ' - tv)
+                    mono.note-local-ty(nm, mono.tuple-ty(tname, i))
+                }
+                nm == '' || tv == '' -> ok = false
+                i = ir.inc(i)
+            }
+        }
+        tn != en -> ok = false
+    }
+    ikind == 'call' -> {
+        callee = mono.call-fn-name(iexpr)
+        cn = mono.ret-tuple-count(callee)
+        cn == en && en > 0 -> {
+
+            ; `let (x, y) = f(...)` → `x, y = f(...)`（Nolang 多返回值调用）
+            ; 元素非整数时先落到临时名再带类型声明：vet 的 declared 表不认多重赋值
+            ; 目标，f64 / str 元素若直接参与运算会被误判成整数溢出。
+            bridge = tuple-needs-bridge(callee, en)
+            lhs = ''
+            all-named = true
+            i = 0
+            (i < en) {
+                nm = mono.pat-ident-at(elems, i)
+                nm == '' -> all-named = false
+                nm != '' -> {
+                    i > 0 -> lhs.push-str(', ')
+                    bridge -> lhs.push-str(bridge-name(i))
+                    ! bridge -> lhs.push-str(normalize-name(nm))
+                }
+                i = ir.inc(i)
+            }
+            all-named -> {
+                value, elines, s2, eok = emit-expr(iexpr, seq)
+                lines = append-lines(lines, elines)
+                eok -> {
+                    assign = ''
+                    assign.push-str(lhs)
+                    assign.push-str(' = ')
+                    assign.push-str(value)
+                    lines = append-line(lines, assign)
+                    bridge -> lines = append-lines(lines, bridge-lines(elems, callee, en))
+                    i = 0
+                    (i < en) {
+                        nm = mono.pat-ident-at(elems, i)
+                        nm != '' -> mono.note-local-ty(nm, mono.ret-tuple-ty(callee, i))
+                        i = ir.inc(i)
+                    }
+                }
+                ! eok -> ok = false
+                seq-out = s2
+            }
+            ! all-named -> ok = false
+        }
+        cn != en -> ok = false
+    }
+    ikind != 'tuple' && ikind != 'path' && ikind != 'call' -> ok = false
+}
+
+; emit-let-stmt: let pat = init → 局部变量赋值
+emit-let-stmt = (stmt json, seq i64) (lines json, seq-out i64) {
+    lines = json.new()
+    seq-out = seq
+    l = get-child-or(stmt, 'let')
+    pat = get-child-or(l, 'pat')
+    ident = get-child-or(pat, 'ident')
+    name = get-str-or(ident, 'ident', '')
+
+    ; `let x: T = ...` 的 pat 是 {"type": {"pat": ...}}，取出内层绑定名
+    ann-name = ''
+    name == '' -> {
+        inner = get-child-or(get-child-or(pat, 'type'), 'pat')
+        ann-name = get-str-or(get-child-or(inner, 'ident'), 'ident', '')
+        ann-name != '' -> name = ann-name
+    }
+
+    ; P26：元组解构 `let (x, y) = ...`
+    elems = mono.pat-tuple-elems(pat)
+    en = elems.arr-len()
+    en > 0 -> {
+        tlines, s1, tok = emit-tuple-destructure(l, elems, en, seq)
+        lines = append-lines(lines, tlines)
+        seq-out = s1
+        ! tok -> {
+            lines = append-line(lines, '; r2no: tuple destructuring not mapped')
+            lines = append-line(lines, '...')
+        }
+    }
+    en == 0 -> {
+        name == '' -> {
+            lines = append-line(lines, '; r2no: let pattern not mapped')
+            lines = append-line(lines, '...')
+        }
+        name != '' -> {
+            init = get-child-or(l, 'init')
+            iexpr = get-child-or(init, 'expr')
+            ikv = iexpr.obj-key(0)
+            is-closure = false
+            ikv: {
+                ok -> ikv == 'closure' -> is-closure = true
+
+                -> _
+            }
+            is-closure -> {
+                CLOSURES.set-key(normalize-name(name), iexpr)
+                lines = append-line(lines, '')
+                lines = append-line(lines, '; r2no: closure ' - name - ' -> inlined at call sites')
+                seq-out = seq
+            }
+            ! is-closure -> {
+
+                ; P26：元组字面量不生成容器，只登记元素
+                is-tuple = false
+                ikv: {
+                    ok -> ikv == 'tuple' -> is-tuple = true
+
+                    -> _
+                }
+                is-tuple -> {
+                    tlines, s1, tok = emit-tuple-literal(iexpr, seq, normalize-name(name))
+                    lines = append-lines(lines, tlines)
+                    seq-out = s1
+                    ! tok -> {
+                        lines = append-line(lines, '; r2no: tuple literal not mapped')
+                        lines = append-line(lines, '...')
+                    }
+                }
+                ! is-tuple -> {
+
+                    ; P27：`let t = f(...)`（f 返回元组）→ `t_0, t_1 = f(...)`
+                    is-call-tuple = mono.call-ret-tuple-count(iexpr) > 0
+                    is-call-tuple -> {
+                        ctlines, s1, ctok = emit-call-tuple-let(iexpr, seq, normalize-name(name))
+                        lines = append-lines(lines, ctlines)
+                        seq-out = s1
+                        ! ctok -> {
+                            lines = append-line(lines, '; r2no: tuple-returning call not mapped')
+                            lines = append-line(lines, '...')
+                        }
+                    }
+                    ! is-call-tuple -> {
+
+                        ; struct 字面量直接绑定到目标名，避免别名赋值后读字段的 codegen 缺陷。
+                        is-struct = false
+                        ikv: {
+                            ok -> ikv == 'struct' -> is-struct = true
+
+                            -> _
+                        }
+                        is-struct -> {
+                            value, elines, s2, ok = emit-struct-lit-expr(iexpr, seq, normalize-name(name))
+                            lines = append-lines(lines, elines)
+                            ! ok -> {
+                                lines = append-line(lines, '; r2no: let initializer not mapped')
+                                lines = append-line(lines, '...')
+                            }
+                            seq-out = s2
+                        }
+                        ! is-struct -> {
+                            value, elines, s2, ok = emit-expr(iexpr, seq)
+                            lines = append-lines(lines, elines)
+                            ok -> lines = append-line(lines, normalize-name(name) - ' = ' - value)
+                            ! ok -> {
+                                lines = append-line(lines, '; r2no: let initializer not mapped')
+                                lines = append-line(lines, '...')
+                            }
+                            seq-out = s2
+                        }
+
+                        ; P25：登记局部变量类型（优先 `let x: T` 的显式注解），供后续推断实参类型
+                        mono.note-local-let(name, l, iexpr)
+                    }
+                }
+            }
+        }
+    }
+}
+
+; emit-tuple-result: 多返回值函数的结果表达式 → 逐个赋给出参 r0 / r1 / ...
+; 元素个数与出参个数不一致时失败（调用方落占位符）。
+emit-tuple-result = (node json, seq i64) (lines json, seq-out i64, ok bool) {
+    lines = json.new()
+    seq-out = seq
+    ok = false
+    arity = out-arity()
+    elems = mono.expr-elems(node)
+    n = elems.arr-len()
+    n == arity && n > 0 -> {
+        ok = true
+        i = 0
+        (i < n) {
+            ev = elems.arr-get(i)
+            ev: {
+                ok -> {
+                    e json = it
+                    value, elines, s2, eok = emit-expr(e, seq-out)
+                    lines = append-lines(lines, elines)
+                    seq-out = s2
+                    eok -> lines = append-line(lines, ret-name(i, arity) - ' = ' - value)
+                    ! eok -> ok = false
+                }
+
+                err -> ok = false
+
+                nil -> ok = false
+            }
+            i = ir.inc(i)
+        }
+    }
+
+    ; `fn f() -> (i64, i64) { pair(a, b) }`：尾表达式本身就是多返回值调用
+    n == 0 -> {
+        cn = mono.call-ret-tuple-count(node)
+        cn == arity && cn > 0 -> {
+            value, elines, s2, eok = emit-expr(node, seq)
+            lines = append-lines(lines, elines)
+            seq-out = s2
+            eok -> {
+                lhs = ''
+                i = 0
+                (i < cn) {
+                    i > 0 -> lhs.push-str(', ')
+                    lhs.push-str(ret-name(i, arity))
+                    i = ir.inc(i)
+                }
+                assign = ''
+                assign.push-str(lhs)
+                assign.push-str(' = ')
+                assign.push-str(value)
+                lines = append-line(lines, assign)
+                ok = true
+            }
+        }
+    }
+}
+
+; emit-expr-stmt: 表达式语句；末尾且函数有输出时作为返回值
+emit-expr-stmt = (stmt json, seq i64, as-result bool) (lines json, seq-out i64) {
+    lines = json.new()
+    seq-out = seq
+    arr = get-child-or(stmt, 'expr')
+    ev = arr.arr-get(0)
+    is-stmt = false
+    sv = arr.arr-get(1)
+    sv: {
+        ok -> {
+            sj json = it
+            bv = sj.bool()
+            bv: {
+                ok -> is-stmt = it
+
+                -> _
+            }
+        }
+
+        -> _
+    }
+    ev: {
+        ok -> {
+            e json = it
+            ek-v = e.obj-key(0)
+            ekind = ''
+            ek-v: {
+                ok -> ekind = it
+
+                -> _
+            }
+            can-standalone = ekind == 'call' || ekind == 'method_call'
+
+            ; P27：多返回值函数的尾表达式 → 逐个赋给出参
+            multi = as-result && ! is-stmt && out-arity() > 1
+            multi -> {
+                tlines, s3, tok = emit-tuple-result(e, seq)
+                lines = append-lines(lines, tlines)
+                ! tok -> {
+                    lines = append-line(lines, '; r2no: tuple return arity mismatch')
+                    lines = append-line(lines, '...')
+                }
+                seq-out = s3
+            }
+            ! multi -> {
+                value, elines, s2, supported = emit-expr(e, seq)
+                lines = append-lines(lines, elines)
+                supported && as-result && ! is-stmt -> lines = append-line(lines, 'r = ' - value)
+                supported && is-stmt && can-standalone -> lines = append-line(lines, value)
+                supported && ! as-result && ! (is-stmt && can-standalone) -> {
+                    lines = append-line(lines, '; r2no: expression statement dropped')
+                    lines = append-line(lines, '...')
+                }
+                ! supported -> {
+                    lines = append-line(lines, '; r2no: expression not mapped')
+                    lines = append-line(lines, '...')
+                }
+                seq-out = s2
+            }
+        }
+
+        -> {
+            lines = append-line(lines, '; r2no: empty expression statement')
+            lines = append-line(lines, '...')
+        }
+    }
+}
+
+; emit-return-stmt: return expr / return;
+emit-return-stmt = (stmt json, seq i64) (lines json, seq-out i64) {
+    lines = json.new()
+    seq-out = seq
+    r = get-child-or(stmt, 'return')
+    ev = r.get('expr')
+    ev: {
+        ok -> {
+            e json = it
+            multi = out-arity() > 1
+            multi -> {
+                tlines, s3, tok = emit-tuple-result(e, seq)
+                lines = append-lines(lines, tlines)
+                ! tok -> {
+                    lines = append-line(lines, '; r2no: tuple return arity mismatch')
+                    lines = append-line(lines, '...')
+                }
+                lines = append-line(lines, 'return')
+                seq-out = s3
+            }
+            ! multi -> {
+                value, elines, s2, supported = emit-expr(e, seq)
+                lines = append-lines(lines, elines)
+                supported -> lines = append-line(lines, 'r = ' - value)
+                ! supported -> {
+                    lines = append-line(lines, '; r2no: return expression not mapped')
+                    lines = append-line(lines, '...')
+                }
+                lines = append-line(lines, 'return')
+                seq-out = s2
+            }
+        }
+
+        -> lines = append-line(lines, 'return')
+    }
+}
+
+; emit-expr-as-stmt: expr 语句分发；is-tail 决定是否作为返回值
+; syn 把 return / 语句级 if 都包在 {"expr":[..., semi]} 里，需按内层 kind 分流。
+emit-expr-as-stmt = (stmt json, seq i64, is-tail bool, has-output bool) (lines json, seq-out i64) {
+    lines = json.new()
+    seq-out = seq
+    arr = get-child-or(stmt, 'expr')
+    ev = arr.arr-get(0)
+    ev: {
+        ok -> {
+            e json = it
+            ek = e.obj-key(0)
+            ek: {
+                ok -> {
+                    inner = it
+                    inner == 'return' -> {
+                        lines, seq-out = emit-return-stmt(e, seq)
+                    }
+                    inner == 'if' -> {
+                        if-has-return(e) -> {
+
+                            ; 语句级 if：分支按语句降级，return 直接透传
+                            lines, seq-out = emit-if-stmt(e, seq)
+                        }
+                        ! if-has-return(e) -> {
+
+                            ; 值 if：走表达式降级，末尾且有输出时作返回值
+                            as-result = is-tail && has-output
+                            lines, seq-out = emit-expr-stmt(stmt, seq, as-result)
+                        }
+                    }
+                    inner == 'while' -> {
+                        lines, seq-out = emit-while-stmt(e, seq)
+                    }
+                    inner == 'for_loop' -> {
+                        lines, seq-out = emit-for-stmt(e, seq)
+                    }
+                    inner == 'assign' -> {
+                        lines, seq-out = emit-assign-stmt(e, seq)
+                    }
+                    inner == 'binary' && is-compound-op(get-str-or(get-child-or(e, 'binary'), 'op', '')) -> {
+                        lines, seq-out = emit-compound-stmt(e, seq)
+                    }
+                    inner != 'return' && inner != 'if' && inner != 'while' && inner != 'for_loop' && inner != 'assign' && ! (inner == 'binary' && is-compound-op(get-str-or(get-child-or(e, 'binary'), 'op', ''))) -> {
+                        as-result = is-tail && has-output
+                        lines, seq-out = emit-expr-stmt(stmt, seq, as-result)
+                    }
+                }
+
+                -> {
+                    lines = append-line(lines, '; r2no: empty expression statement')
+                    lines = append-line(lines, '...')
+                }
+            }
+        }
+
+        -> {
+            lines = append-line(lines, '; r2no: empty expression statement')
+            lines = append-line(lines, '...')
+        }
+    }
+}
+
+; emit-stmts: 语句列表降级（供函数体与 if 分支共用）
+; emit-return-stmt 接收的是 {"return":...} 节点，这里 e 正是该节点。
+emit-stmts = (stmts json, seq i64) (lines json, seq-out i64) {
+    lines = json.new()
+    seq-out = seq
+    cnt = stmts.arr-len()
+    i = 0
+    (i < cnt) {
+        sv = stmts.arr-get(i)
+        sv: {
+            ok -> {
+                stmt json = it
+                sk = stmt.obj-key(0)
+                sk: {
+                    ok -> {
+                        kind = it
+                        kind == 'let' -> {
+                            bl, s2 = emit-let-stmt(stmt, seq)
+                            lines = append-lines(lines, bl)
+                            seq = s2
+                        }
+                        kind == 'expr' -> {
+
+                            ; 分支内语句不把末尾表达式当函数返回值
+                            bl, s2 = emit-expr-as-stmt(stmt, seq, false, false)
+                            lines = append-lines(lines, bl)
+                            seq = s2
+                        }
+                        kind != 'let' && kind != 'expr' -> {
+                            lines = append-line(lines, '; r2no: stmt ' - kind - ' not mapped')
+                            lines = append-line(lines, '...')
+                        }
+                    }
+
+                    -> _
+                }
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; emit-body: 函数体语句降级（单输出，供 emit.no 跨模块调用）
+emit-body = (f json, has-output bool) (lines json) {
+    lines = json.new()
+    CLOSURES = json.new()
+    stmts = get-child-or(f, 'stmts')
+    cnt = stmts.arr-len()
+    seq = 0
+    i = 0
+    (i < cnt) {
+        sv = stmts.arr-get(i)
+        sv: {
+            ok -> {
+                stmt json = it
+                sk = stmt.obj-key(0)
+                sk: {
+                    ok -> {
+                        kind = it
+                        kind == 'let' -> {
+                            bl, s2 = emit-let-stmt(stmt, seq)
+                            lines = append-lines(lines, bl)
+                            seq = s2
+                        }
+                        kind == 'expr' -> {
+                            is-tail = ir.inc(i) == cnt
+                            bl, s2 = emit-expr-as-stmt(stmt, seq, is-tail, has-output)
+                            lines = append-lines(lines, bl)
+                            seq = s2
+                        }
+                        kind == 'return' -> {
+                            bl, s2 = emit-return-stmt(stmt, seq)
+                            lines = append-lines(lines, bl)
+                            seq = s2
+                        }
+                        kind != 'let' && kind != 'expr' && kind != 'return' -> {
+                            lines = append-line(lines, '; r2no: stmt ' - kind - ' not mapped')
+                            lines = append-line(lines, '...')
+                        }
+                    }
+
+                    -> _
+                }
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+    lines.arr-len() == 0 -> lines = append-line(lines, '...')
+}

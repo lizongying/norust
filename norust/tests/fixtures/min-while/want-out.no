@@ -1,0 +1,51 @@
+; rust2no P28 output
+sum-to = (n i64) (r i64) {
+    s = 0
+    i = 1
+    (i <= n) {
+
+        #{overflow=wrap}
+        r2no-t0 = s + i
+        r2no-v0 = r2no-t0: {
+            ok -> it
+
+            -> 0
+        }
+        s = r2no-v0
+
+        #{overflow=wrap}
+        r2no-t1 = i + 1
+        r2no-v1 = r2no-t1: {
+            ok -> it
+
+            -> 0
+        }
+        i = r2no-v1
+    }
+    r = s
+}
+
+countdown = (n i64) (r i64) {
+    c = 0
+    (n > 0) {
+
+        #{overflow=wrap}
+        r2no-t0 = c + 1
+        r2no-v0 = r2no-t0: {
+            ok -> it
+
+            -> 0
+        }
+        c = r2no-v0
+
+        #{overflow=wrap}
+        r2no-t1 = n - 1
+        r2no-v1 = r2no-t1: {
+            ok -> it
+
+            -> 0
+        }
+        n = r2no-v1
+    }
+    r = c
+}

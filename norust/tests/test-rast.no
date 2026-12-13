@@ -1,0 +1,151 @@
+; P0 契约冻结测试：RAST 读取 / schema 校验 / 节点计数
+; 期望值来自各 fixture 的 want.analyze.noml（独立计算的规范值，非工具输出拷贝）
+
+# std/fs
+# std/noml
+# norust/tests/assert
+# norust/src/rast
+
+; golden 单字段读取：doc.get-* 消费句柄，故每次取值都重新 parse。
+; 返回哨兵值表示字段缺失或类型不符（测试会因此失败，不会静默通过）。
+golden-str = (path str, key str) (v str) {
+    v = ''
+    b = fs.read-file(path)
+    {
+        b.len() > 0 -> {
+            s = b.to-str()
+            s: {
+                ok -> {
+                    d = noml.parse(it)
+                    d: {
+                        ok -> {
+                            got = it.get-str(key)
+                            v = got: {
+                                ok -> it
+
+                                -> ''
+                            }
+                        }
+
+                        -> v = ''
+                    }
+                }
+
+                -> v = ''
+            }
+        }
+
+        -> v = ''
+    }
+}
+
+golden-i64 = (path str, key str) (v i64) {
+    v = -99999
+    b = fs.read-file(path)
+    {
+        b.len() > 0 -> {
+            s = b.to-str()
+            s: {
+                ok -> {
+                    d = noml.parse(it)
+                    d: {
+                        ok -> {
+                            got = it.get-i64(key)
+                            v = got: {
+                                ok -> it
+
+                                -> -99999
+                            }
+                        }
+
+                        -> v = -99999
+                    }
+                }
+
+                -> v = -99999
+            }
+        }
+
+        -> v = -99999
+    }
+}
+
+golden-bool = (path str, key str) (v bool) {
+    v = false
+    b = fs.read-file(path)
+    {
+        b.len() > 0 -> {
+            s = b.to-str()
+            s: {
+                ok -> {
+                    d = noml.parse(it)
+                    d: {
+                        ok -> {
+                            got = it.get-bool(key)
+                            v = got: {
+                                ok -> it
+
+                                -> false
+                            }
+                        }
+
+                        -> v = false
+                    }
+                }
+
+                -> v = false
+            }
+        }
+
+        -> v = false
+    }
+}
+
+; check-fixture: 对单个 fixture 比对 analyze 结果与 golden
+check-fixture = (cname str) {
+    root = 'norust/tests/fixtures/' - cname - '/'
+    rast-path = root - 'rast.json'
+    want-path = root - 'want.analyze.noml'
+
+    res = rast.analyze(rast-path)
+
+    status = res.get-str('status')
+    want-status = golden-str(want-path, 'status')
+    status: {
+        ok -> assert.assert-str-eq(it, want-status, cname - ' status')
+
+        -> assert.assert-str-eq('', want-status, cname - ' status')
+    }
+
+    ok-bool = res.get-bool('version-ok')
+    want-vk = golden-bool(want-path, 'version-ok')
+    ok-bool: {
+        ok -> assert.assert-true(it == want-vk, cname - ' version-ok')
+
+        -> assert.assert-true(false, cname - ' version-ok')
+    }
+
+    items = res.get-i64('items')
+    want-items = golden-i64(want-path, 'items')
+    items: {
+        ok -> assert.assert-eq(it, want-items, cname - ' items')
+
+        -> assert.assert-eq(-99999, want-items, cname - ' items')
+    }
+
+    nodes = res.get-i64('nodes')
+    want-nodes = golden-i64(want-path, 'nodes')
+    nodes: {
+        ok -> assert.assert-eq(it, want-nodes, cname - ' nodes')
+
+        -> assert.assert-eq(-99999, want-nodes, cname - ' nodes')
+    }
+}
+
+check-fixture('min-fn')
+check-fixture('min-struct')
+check-fixture('names-lib')
+check-fixture('bad-schema')
+assert.summary()
+fcount = assert.failed-count()
+fcount > 0 -> exit(1)

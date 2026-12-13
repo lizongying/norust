@@ -1,0 +1,333 @@
+; rust2no — Rust → Nolang 静态转译器（以 Nolang 实现）
+; 当前阶段：P28（浮点溢出声明：每条 f64/f32 算术发 `#{overflow=inf}`，对齐 Rust 的 IEEE 语义）
+
+# std/fs
+# std/json
+# std/os
+# norust/src/rast
+# norust/src/canon
+# norust/src/emit
+# norust/src/audit
+# norust/src/registry
+# norust/src/e2e
+
+VERSION = '0.0.29-p28'
+OUT-DIR = 'out'
+DEFAULT-NO-BIN = '/Users/lizongying/IdeaProjects/no/bin/no'
+
+usage = () {
+    print('rust2no {VERSION}')
+    print('usage:')
+    print('  names                  emit Nolang source + manifest + audit for bundled names crate')
+    print('  audit <crate>          re-audit generated files for a bundled crate')
+    print('  check <crate>          run full e2e gates (vet/build/audit) in tmp/')
+    print('  diff <fixture>         runtime diff (min-expr/min-if/min-if-stmt/min-while/min-for/min-call/min-mod/min-method/min-file-mod/min-tree-mod/min-trait-iter/min-adapters/min-generics/min-capture/min-chains/min-mono/min-constraints/min-more-adapters/min-multi-mono/min-multi-inst/min-generic-struct/min-method-mono/min-local-ty/min-expr-ty/min-tuple/min-tuple-ret/min-float)')
+    print('  rast-info <rast.json>  parse + validate + count a RAST fixture')
+    print('  version                print version')
+}
+
+; json-num: 安全读取整数
+json-num = (j json, key str) (n i64) {
+    n = -1
+    got = j.get-i64(key)
+    got: {
+        ok -> n = it
+
+        -> _
+    }
+}
+
+; res-str: 安全读取字符串字段
+res-str = (j json, key str) (s str) {
+    s = ''
+    got = j.get-str(key)
+    got: {
+        ok -> s = it
+
+        -> _
+    }
+}
+
+; no-bin: 允许 NO_BIN 覆盖本地编译器路径
+no-bin = () (p str) {
+    p = DEFAULT-NO-BIN
+    v = os.get-env('NO_BIN')
+    v: {
+        ok -> p = it
+
+        -> _
+    }
+}
+
+; run-gates: 实际执行 L3 的 vet / build，返回是否都通过
+run-gates = (source str) (vet-ok bool, build-ok bool) {
+    bin = no-bin()
+    vc = process.shell(bin - ' vet --strict ' - source - ' >/dev/null 2>&1')
+    vet-ok = vc == 0
+    bc = process.shell(bin - ' build -o tmp/r2no-audit-build ' - source - ' >/dev/null 2>&1')
+    build-ok = bc == 0
+}
+
+; nast-count: 复用 canon arena 计数（lower 是 1:1 映射）
+nast-count = (rast-path str) (n i64) {
+    arena = json.new()
+    valid = canon.build(rast-path, arena)
+    valid -> n = canon.node-count(arena)
+    ! valid -> n = -1
+}
+
+; write-or-exit: 写文件，失败即 exit 1
+write-or-exit = (path str, text str) {
+    w = fs.write-str(path, text)
+    w: {
+        ok -> _
+
+        -> {
+            print('write failed: ' - path)
+            exit(1)
+        }
+    }
+}
+
+; audit-to: 跑 L3 + 生成 audit.noml，返回审核信息 json
+; ca/cb/cc 为 A/B/C 类 item 计数
+audit-to = (crate str, source str, manifest-path str, audit-path str, rast-nodes i64, nast-nodes i64, ca i64, cb i64, cc i64) (res json) {
+    vet-ok = false
+    build-ok = false
+    vet-ok, build-ok = run-gates(source)
+    src-bytes = fs.read-file(source)
+    src-text = ''
+    src-bytes.len() > 0 -> {
+        decoded = src-bytes.to-str()
+        decoded: {
+            ok -> src-text = it
+
+            -> _
+        }
+    }
+    report = audit.build(src-text, manifest-path, rast-nodes, nast-nodes, vet-ok, build-ok, ca, cb, cc)
+    write-or-exit(audit-path, report)
+
+    res = json.new()
+    res.set-str('status', 'ok')
+    res.set-str('crate', crate)
+    res.set-i64('nodes', rast-nodes)
+    res.set-bool('vet-ok', vet-ok)
+    res.set-bool('build-ok', build-ok)
+    res.set-str('audit', audit-path)
+}
+
+; report: 统一输出 analyze 结果；非 ok 状态退出 1
+report = (rast-path str) {
+    res = rast.analyze(rast-path)
+    print(res.stringify())
+    status = res.get-str('status')
+    st = 'bad-json'
+    st = status: {
+        ok -> it
+
+        -> 'bad-json'
+    }
+    st != 'ok' -> exit(1)
+}
+
+; known-or-exit: crate 必须在注册表中
+known-or-exit = (crate str) (path str) {
+    path = registry.rast-path(crate)
+    path == '' -> {
+        print('unknown crate: ' - crate)
+        exit(1)
+    }
+}
+
+; emit-crate: 用户只需输入 crate 名；生成源码 + manifest + audit
+emit-crate = (crate str) {
+    p = known-or-exit(crate)
+    res = rast.analyze(p)
+    status = res.get-str('status')
+    st = 'bad-json'
+    st = status: {
+        ok -> it
+
+        -> 'bad-json'
+    }
+    st != 'ok' -> {
+        print(res.stringify())
+        exit(1)
+    }
+
+    nodes = json-num(res, 'nodes')
+    os.mkdir(OUT-DIR, 493)
+    source = OUT-DIR - '/' - crate - '.no'
+    manifest-path = OUT-DIR - '/' - crate - '.manifest.noml'
+    audit-path = OUT-DIR - '/' - crate - '.audit.noml'
+
+    b = emit.bundle(p, source)
+    text = b.get-str('text')
+    text: {
+        ok -> {
+            generated str = it
+            write-or-exit(source, generated)
+        }
+
+        -> {
+            print('emit: empty source')
+            exit(1)
+        }
+    }
+    manifest = b.get-str('manifest')
+    manifest: {
+        ok -> {
+            manifest-text str = it
+            write-or-exit(manifest-path, manifest-text)
+        }
+
+        -> {
+            print('emit: empty manifest')
+            exit(1)
+        }
+    }
+
+    nn = nast-count(p)
+    ca = json-num(b, 'class-a')
+    cb = json-num(b, 'class-b')
+    cc = json-num(b, 'class-c')
+    audit-to(crate, source, manifest-path, audit-path, nodes, nn, ca, cb, cc)
+    ph = json-num(b, 'placeholders')
+    print('{"status":"ok","crate":"' - crate - '","nodes":' - nodes.to-str() - ',"placeholders":' - ph.to-str() - ',"coverage":"a=' - ca.to-str() - ',b=' - cb.to-str() - ',c=' - cc.to-str() - '","out":"' - source - '","audit":"' - audit-path - '"}')
+}
+
+; audit-crate: 对已生成的源码/manifest 重新审核，不重新发射
+audit-crate = (crate str) {
+    p = known-or-exit(crate)
+    res = rast.analyze(p)
+    nodes = json-num(res, 'nodes')
+    source = OUT-DIR - '/' - crate - '.no'
+    manifest-path = OUT-DIR - '/' - crate - '.manifest.noml'
+    audit-path = OUT-DIR - '/' - crate - '.audit.noml'
+    nn = nast-count(p)
+    b = emit.bundle(p, source)
+    ca = json-num(b, 'class-a')
+    cb = json-num(b, 'class-b')
+    cc = json-num(b, 'class-c')
+    result = audit-to(crate, source, manifest-path, audit-path, nodes, nn, ca, cb, cc)
+    print(result.stringify())
+}
+
+; check-crate: 单参数端到端门禁；verdict 非 pass/conditional-pass 即退出 1
+check-crate = (crate str) {
+    fx = registry.fixture(crate)
+    fx == '' -> {
+        print('unknown crate: ' - crate)
+        exit(1)
+    }
+    result = e2e.run-fixture(fx)
+    status = res-str(result, 'status')
+    status != 'ok' -> {
+        print(result.stringify())
+        exit(1)
+    }
+    report = res-str(result, 'report')
+    print(report)
+    ! e2e.verdict-accepted(report) -> exit(1)
+}
+
+; diff-fixture: 运行时差分；当前支持数值/控制流 fixture
+diff-fixture = (fixture str) {
+    ok = false
+    known = fixture == 'min-expr' || fixture == 'min-if' || fixture == 'min-if-stmt' || fixture == 'min-while' || fixture == 'min-for' || fixture == 'min-call' || fixture == 'min-mod' || fixture == 'min-method' || fixture == 'min-file-mod' || fixture == 'min-tree-mod' || fixture == 'min-trait-iter' || fixture == 'min-adapters' || fixture == 'min-generics' || fixture == 'min-capture' || fixture == 'min-chains' || fixture == 'min-mono' || fixture == 'min-constraints' || fixture == 'min-more-adapters' || fixture == 'min-multi-mono' || fixture == 'min-multi-inst' || fixture == 'min-generic-struct' || fixture == 'min-method-mono' || fixture == 'min-local-ty' || fixture == 'min-expr-ty' || fixture == 'min-tuple' || fixture == 'min-tuple-ret' || fixture == 'min-float'
+    fixture == 'min-expr' -> ok = e2e.diff-min-expr()
+    fixture == 'min-if' -> ok = e2e.diff-min-if()
+    fixture == 'min-if-stmt' -> ok = e2e.diff-min-if-stmt()
+    fixture == 'min-while' -> ok = e2e.diff-min-while()
+    fixture == 'min-for' -> ok = e2e.diff-min-for()
+    fixture == 'min-call' -> ok = e2e.diff-min-call()
+    fixture == 'min-mod' -> ok = e2e.diff-min-mod()
+    fixture == 'min-method' -> ok = e2e.diff-min-method()
+    fixture == 'min-file-mod' -> ok = e2e.diff-min-file-mod()
+    fixture == 'min-tree-mod' -> ok = e2e.diff-min-tree-mod()
+    fixture == 'min-trait-iter' -> ok = e2e.diff-min-trait-iter()
+    fixture == 'min-adapters' -> ok = e2e.diff-min-adapters()
+    fixture == 'min-generics' -> ok = e2e.diff-min-generics()
+    fixture == 'min-capture' -> ok = e2e.diff-min-capture()
+    fixture == 'min-chains' -> ok = e2e.diff-min-chains()
+    fixture == 'min-mono' -> ok = e2e.diff-min-mono()
+    fixture == 'min-constraints' -> ok = e2e.diff-min-constraints()
+    fixture == 'min-more-adapters' -> ok = e2e.diff-min-more-adapters()
+    fixture == 'min-multi-mono' -> ok = e2e.diff-min-multi-mono()
+    fixture == 'min-multi-inst' -> ok = e2e.diff-min-multi-inst()
+    fixture == 'min-generic-struct' -> ok = e2e.diff-min-generic-struct()
+    fixture == 'min-method-mono' -> ok = e2e.diff-min-method-mono()
+    fixture == 'min-local-ty' -> ok = e2e.diff-min-local-ty()
+    fixture == 'min-expr-ty' -> ok = e2e.diff-min-expr-ty()
+    fixture == 'min-tuple' -> ok = e2e.diff-min-tuple()
+    fixture == 'min-tuple-ret' -> ok = e2e.diff-min-tuple-ret()
+    fixture == 'min-float' -> ok = e2e.diff-min-float()
+    ! known -> {
+        print('diff: unsupported fixture: ' - fixture)
+        exit(1)
+    }
+    ! ok -> {
+        print('diff: runtime mismatch: ' - fixture)
+        exit(1)
+    }
+    flag = ok ? 'true' : 'false'
+    print('{"fixture":"' - fixture - '","runtime-diff":' - flag - '}')
+}
+
+; 入口（顶层语句；入口点由编译器自动合成）
+cmd = os.arg(1)
+cmd: {
+    ok -> {
+        c = it
+        c == 'names' -> emit-crate('names')
+        c == 'audit' -> {
+            arg2 = os.arg(2)
+            arg2: {
+                ok -> audit-crate(it)
+
+                -> {
+                    print('audit: missing <crate>')
+                    exit(1)
+                }
+            }
+        }
+        c == 'check' -> {
+            arg2 = os.arg(2)
+            arg2: {
+                ok -> check-crate(it)
+
+                -> {
+                    print('check: missing <crate>')
+                    exit(1)
+                }
+            }
+        }
+        c == 'diff' -> {
+            arg2 = os.arg(2)
+            arg2: {
+                ok -> diff-fixture(it)
+
+                -> {
+                    print('diff: missing <fixture>')
+                    exit(1)
+                }
+            }
+        }
+        c == 'version' -> print(VERSION)
+        c == 'rast-info' -> {
+            arg2 = os.arg(2)
+            arg2: {
+                ok -> report(it)
+
+                -> {
+                    print('rast-info: missing <rast.json> path')
+                    exit(1)
+                }
+            }
+        }
+        c != 'names' && c != 'audit' && c != 'check' && c != 'diff' && c != 'version' && c != 'rast-info' -> usage()
+    }
+
+    -> usage()
+}

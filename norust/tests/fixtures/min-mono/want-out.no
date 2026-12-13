@@ -1,0 +1,12 @@
+; rust2no P28 output
+identity-i64 = (x i64) (r i64) {
+    r = x
+}
+
+nested-i64 = (x i64) (r i64) {
+    r = identity-i64(identity-i64(x))
+}
+
+mono = () (r i64) {
+    r = nested-i64(7)
+}

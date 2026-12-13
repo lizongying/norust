@@ -1,0 +1,163 @@
+; P3 测试：audit.build 的 L1~L3 门禁与 audit.noml 结构
+
+# std/fs
+# std/noml
+# norust/tests/assert
+# norust/src/audit
+
+read-text = (path str) (s str) {
+    s = ''
+    b = fs.read-file(path)
+    b.len() > 0 -> {
+        v = b.to-str()
+        v: {
+            ok -> s = it
+
+            -> _
+        }
+    }
+}
+
+root-str = (text str, key str) (v str) {
+    v = ''
+    parsed = noml.parse(text)
+    parsed: {
+        ok -> {
+            d = it
+            got = d.get-str(key)
+            got: {
+                ok -> v = it
+
+                -> _
+            }
+        }
+
+        -> _
+    }
+}
+
+nested-str = (text str, parent str, key str) (v str) {
+    v = ''
+    parsed = noml.parse(text)
+    parsed: {
+        ok -> {
+            d = it
+            p = d.get(parent)
+            p: {
+                ok -> {
+                    nd = it
+                    got = d.node-pool.get-str(nd, key)
+                    got: {
+                        ok -> v = it
+
+                        -> _
+                    }
+                }
+
+                -> _
+            }
+        }
+
+        -> _
+    }
+}
+
+nested-i64 = (text str, parent str, key str) (n i64) {
+    n = -1
+    parsed = noml.parse(text)
+    parsed: {
+        ok -> {
+            d = it
+            p = d.get(parent)
+            p: {
+                ok -> {
+                    nd = it
+                    got = d.node-pool.get-i64(nd, key)
+                    got: {
+                        ok -> n = it
+
+                        -> _
+                    }
+                }
+
+                -> _
+            }
+        }
+
+        -> _
+    }
+}
+
+nested-f64 = (text str, parent str, key str) (v f64) {
+    v = -1.0
+    parsed = noml.parse(text)
+    parsed: {
+        ok -> {
+            d = it
+            p = d.get(parent)
+            p: {
+                ok -> {
+                    nd = it
+                    got = d.node-pool.get-f64(nd, key)
+                    got: {
+                        ok -> v = it
+
+                        -> _
+                    }
+                }
+
+                -> _
+            }
+        }
+
+        -> _
+    }
+}
+
+near = (a f64, b f64) (yes bool) {
+    yes = false
+
+    #{overflow=inf}
+    diff = a - b
+    diff < 0 -> diff = -diff
+    diff < 0.001 -> yes = true
+}
+
+source = read-text('norust/tests/fixtures/names-lib/want-out.no')
+manifest-path = 'norust/tests/fixtures/names-lib/want-manifest.noml'
+assert.assert-true(source.len() > 0, 'source loaded')
+
+report = audit.build(source, manifest-path, 1813, 1813, true, true, 2, 6, 2)
+assert.assert-str-eq(root-str(report, 'schema'), 'r2no-audit/1', 'audit schema')
+assert.assert-eq(nested-i64(report, 'counts', 'placeholders'), 2, 'audit placeholder count')
+assert.assert-eq(nested-i64(report, 'by-reason', 'trait'), 2, 'audit trait count')
+assert.assert-str-eq(nested-str(report, 'gates', 'l1-structure'), 'pass', 'l1 gate')
+assert.assert-str-eq(nested-str(report, 'gates', 'l2-consistency'), 'pass', 'l2 gate')
+assert.assert-str-eq(nested-str(report, 'gates', 'l3-vet'), 'pass', 'l3 vet gate')
+assert.assert-str-eq(nested-str(report, 'gates', 'l3-build'), 'pass', 'l3 build gate')
+assert.assert-str-eq(root-str(report, 'verdict'), 'conditional-pass', 'audit verdict')
+
+; P16 coverage：a=0.2 b=0.6 c=0.2（计数 2/6/2）
+assert.assert-true(near(nested-f64(report, 'coverage', 'a'), 0.2), 'coverage a')
+assert.assert-true(near(nested-f64(report, 'coverage', 'b'), 0.6), 'coverage b')
+assert.assert-true(near(nested-f64(report, 'coverage', 'c'), 0.2), 'coverage c')
+assert.assert-str-eq(nested-str(report, 'gates', 'c-ratio'), 'pass', 'c-ratio pass')
+
+; 负例：C 类占比超阈值（c=9, a=0, b=1, total=10 → 0.9 > 0.35）→ gate fail
+bad-c = audit.build(source, manifest-path, 1813, 1813, true, true, 0, 1, 9)
+assert.assert-str-eq(nested-str(bad-c, 'gates', 'c-ratio'), 'fail', 'c-ratio negative')
+
+; 负例：nast 节点数超过 rast → L2 必须失败，verdict=fail
+bad-l2 = audit.build(source, manifest-path, 1813, 2000, true, true, 2, 5, 3)
+assert.assert-str-eq(nested-str(bad-l2, 'gates', 'l2-consistency'), 'fail', 'l2 negative')
+assert.assert-str-eq(root-str(bad-l2, 'verdict'), 'fail', 'l2 negative verdict')
+
+; 负例：删掉一个 END 标记 → L1 配对失败
+broken = source.replace-str('; ==== END R2NO-TODO ITEM-0001 ====', '')
+bad-l1 = audit.build(broken, manifest-path, 1813, 1813, true, true, 2, 5, 3)
+assert.assert-str-eq(nested-str(bad-l1, 'gates', 'l1-structure'), 'fail', 'l1 negative')
+assert.assert-str-eq(root-str(bad-l1, 'verdict'), 'fail', 'l1 negative verdict')
+
+assert.summary()
+fcount = assert.failed-count()
+fcount > 0 -> exit(1)

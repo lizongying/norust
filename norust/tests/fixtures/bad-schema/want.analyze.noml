@@ -1,0 +1,8 @@
+; golden — 版本漂移必须短路：不计数、状态 bad-schema
+{
+  status: 'bad-schema'
+  version-ok: false
+  items: -1
+  nodes: -1
+  source: ''
+}

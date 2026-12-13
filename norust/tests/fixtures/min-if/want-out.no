@@ -1,0 +1,27 @@
+; rust2no P28 output
+max-of = (a i64, b i64) (r i64) {
+    r2no-v0 = a > b
+    r2no-v1 = b
+    r2no-v0 -> {
+        r2no-v1 = a
+    }
+    r = r2no-v1
+}
+
+bump-max = (a i64, b i64) (r i64) {
+    r2no-v0 = a > b
+    r2no-v1 = b
+    r2no-v0 -> {
+        r2no-v1 = a
+    }
+    t = r2no-v1
+
+    #{overflow=wrap}
+    r2no-t2 = t + 1
+    r2no-v2 = r2no-t2: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v2
+}

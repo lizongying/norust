@@ -1,0 +1,231 @@
+; rast.no — RAST.json 读取、校验与遍历
+;
+; RAST 是 syn-serde 0.3.2 导出的 syn 2.x AST（JSON），只读外部契约。
+; 本模块封装：文件读取、schema 版本校验、json 解析、节点计数、item 枚举。
+; 全部基于 std/json 的 pool + i64 index 模型（节点深拷贝快照，递归安全）。
+
+# std/fs
+# std/json
+
+; ---- 常量 ----------------------------------------------------------------
+
+; schema 版本：与导出器注入的 _syn-serde 标记比对
+SCHEMA-VERSION = '0.3.2'
+
+; json 值种类（来自 std/json）
+K-ARR = 4
+K-OBJ = 5
+
+; ---- 整数辅助（Nolang 算术返回 ?i64，统一在此解包）------------------------
+
+; add: 安全加法回退（溢出/异常回退到 a），保持返回类型 i64
+add = (a i64, b i64) (c i64) {
+
+    #{overflow=wrap}
+    t = a + b
+    c = t: {
+        ok -> it
+
+        -> a
+    }
+}
+
+; inc: a + 1
+inc = (x i64) (y i64) {
+    y = add(x, 1)
+}
+
+; ---- 读取与校验 ------------------------------------------------------------
+
+; read: 读文件 → str → json.parse；失败回 nil
+; 输出 r 为 ?json，调用方用 match 解 ok/err/nil
+read = (path str) (r ?json) {
+    r = nil
+    bytes = fs.read-file(path)
+    bytes.len() == 0 -> return
+    s = bytes.to-str()
+    s: {
+        ok -> {
+            parsed = json.parse(it)
+            parsed: {
+                ok -> r = it
+
+                -> r = nil
+            }
+        }
+
+        -> r = nil
+    }
+}
+
+; version-ok: 校验根节点 _syn-serde 标记与 schema-version 一致
+version-ok = (root json) (ok bool) {
+    ok = false
+    v = root.get-str('_syn-serde')
+    ok = v: {
+        ok -> v == SCHEMA-VERSION
+
+        -> false
+    }
+}
+
+; ---- 节点计数 --------------------------------------------------------------
+
+; count-node: 递归统计 json 子树节点数（容器本身计 1，子节点累加）
+; 用于 L2 一致性（NAST 节点数 ≤ RAST 节点数）的基线
+count-node = (node json) (n i64) {
+    n = 0
+    k = node.kind()
+    k == K-ARR -> {
+        n = 1
+        len = node.arr-len()
+        i = 0
+        (i < len) {
+            child = node.arr-get(i)
+            child: {
+                ok -> n = add(n, count-node(it))
+
+                -> _
+            }
+            i = inc(i)
+        }
+    }
+    k == K-OBJ -> {
+        n = 1
+        cnt = node.obj-len()
+        i = 0
+        (i < cnt) {
+            key = node.obj-key(i)
+            key: {
+                ok -> {
+                    child = node.get(it)
+                    child: {
+                        ok -> n = add(n, count-node(it))
+
+                        -> _
+                    }
+                }
+
+                -> _
+            }
+            i = inc(i)
+        }
+    }
+    k != K-ARR && k != K-OBJ -> {
+        n = 1
+    }
+}
+
+; node-count: 整棵 RAST 的节点数
+node-count = (root json) (n i64) {
+    n = count-node(root)
+}
+
+; ---- item 枚举 -------------------------------------------------------------
+
+; items: 返回根节点的 items 数组（?json）
+items = (root json) (arr ?json) {
+    arr = root.get('items')
+}
+
+; item-kind: 一个 item 是单键 tagged 对象 { "fn": {...} | "struct": {...} | ... }
+; 返回其键名（即 Rust item 种类），无键返回空串
+item-kind = (item json) (kind str) {
+    kind = ''
+    item.kind() == K-OBJ -> {
+        cnt = item.obj-len()
+        i = 0
+        (i < cnt && kind == '') {
+            key = item.obj-key(i)
+            key: {
+                ok -> {
+                    ; 跳过版本/来源标记，只认真实 item 键
+                    key == '_syn-serde' -> _
+
+                    key == '_source' -> _
+
+                    key != '_syn-serde' && key != '_source' -> kind = it
+                }
+
+                -> _
+            }
+            i = inc(i)
+        }
+    }
+}
+
+; item-count: 顶层 item 数量
+item-count = (root json) (n i64) {
+    n = 0
+    a = items(root)
+    n = a: {
+        ok -> it.arr-len()
+
+        -> 0
+    }
+}
+
+; ---- 单一入口（调用方整模块导入后调 rast.analyze）--------------------------
+
+; status 取值（机器可读，供 CLI / audit 判定门禁）：
+;   ok           读取、校验、计数全部成功
+;   missing-file 文件不存在或为空
+;   bad-json     字节转 str 失败或 json.parse 失败
+;   bad-schema   _syn-serde 标记缺失或与 SCHEMA-VERSION 不符
+; 失败时 items / nodes 一律置 -1（不能用 0，因为 0 是合法的空 RAST 计数值）。
+
+; analyze: 读 RAST.json → 校验 → 计数
+; 可用字段：status(str) / version-ok(bool) / items(i64) / nodes(i64) / source(str)
+analyze = (path str) (out json) {
+    out = json.parse('{"status":"missing-file","version-ok":false,"items":-1,"nodes":-1,"source":""}')
+
+    bytes = fs.read-file(path)
+    {
+        bytes.len() == 0 -> _
+
+        -> {
+            s = bytes.to-str()
+            {
+                s: {
+                    ok -> {
+                        parsed = json.parse(it)
+                        {
+                            parsed: {
+                                ok -> {
+                                    root = it
+                                    vk = version-ok(root)
+                                    out.set-bool('version-ok', vk)
+
+                                    ; 版本漂移即短路：不计算 items / nodes，保持 -1
+                                    {
+                                        ! vk -> out.set-str('status', 'bad-schema')
+
+                                        -> {
+                                            ic = item-count(root)
+                                            nc = node-count(root)
+                                            source = root.get-str('_source')
+                                            src-str = ''
+                                            source: {
+                                                ok -> src-str = it
+
+                                                -> _
+                                            }
+                                            out.set-i64('items', ic)
+                                            out.set-i64('nodes', nc)
+                                            out.set-str('source', src-str)
+                                            out.set-str('status', 'ok')
+                                        }
+                                    }
+                                }
+
+                                -> out.set-str('status', 'bad-json')
+                            }
+                        }
+                    }
+
+                    -> out.set-str('status', 'bad-json')
+                }
+            }
+        }
+    }
+}

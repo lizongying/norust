@@ -1,0 +1,33 @@
+; rust2no P28 output
+add = (a i64, b i64) (r i64) {
+
+    #{overflow=wrap}
+    r2no-t0 = a + b
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v0
+}
+
+mul-add = (a i64, b i64, c i64) (r i64) {
+
+    #{overflow=wrap}
+    r2no-t0 = a * b
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+    t = r2no-v0
+
+    #{overflow=wrap}
+    r2no-t1 = t + c
+    r2no-v1 = r2no-t1: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v1
+}

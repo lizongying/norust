@@ -1,0 +1,44 @@
+; rust2no P28 output
+num {
+    n i64
+}
+
+; r2no: inherent impl num -> methods (ownership/lifetime degraded)
+num.twice = () (r i64) {
+
+    #{overflow=wrap}
+    r2no-t0 = .n * 2
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v0
+}
+
+num.bump = (x i64) (self) {
+
+    #{overflow=wrap}
+    r2no-t0 = .n + x
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+    .n = r2no-v0
+}
+
+double = (n i64) (r i64) {
+    c = num{
+        n: n
+    }
+    r = c.twice()
+}
+
+bumped = (n i64, x i64) (r i64) {
+    c = num{
+        n: n
+    }
+    c.bump(x)
+    r = c.n
+}

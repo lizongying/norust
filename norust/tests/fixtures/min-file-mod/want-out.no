@@ -1,0 +1,32 @@
+; rust2no P28 output
+math-double = (n i64) (r i64) {
+
+    #{overflow=wrap}
+    r2no-t0 = n + n
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v0
+}
+
+math-add = (a i64, b i64) (r i64) {
+
+    #{overflow=wrap}
+    r2no-t0 = a + b
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v0
+}
+
+scale = (n i64) (r i64) {
+    r = math-double(n)
+}
+
+mix = (a i64, b i64) (r i64) {
+    r = math-add(math-double(a), b)
+}

@@ -1,0 +1,69 @@
+; rust2no P28 output
+holder-i64 {
+    value i64
+}
+
+holder-f64 {
+    value f64
+}
+
+; r2no: inherent impl holder -> methods (ownership/lifetime degraded)
+holder-i64.wrap = (value i64) (r holder-i64) {
+    r2no-s0 = holder-i64{
+        value: value
+    }
+    r = r2no-s0
+}
+
+holder-i64.value-of = () (r i64) {
+    r = .value
+}
+
+holder-i64.via-local = (other i64) (r i64) {
+    h = holder-i64.wrap(other)
+    v = h.value-of()
+    r = second-i64(v, other)
+}
+
+holder-f64.wrap = (value f64) (r holder-f64) {
+    r2no-s0 = holder-f64{
+        value: value
+    }
+    r = r2no-s0
+}
+
+holder-f64.value-of = () (r f64) {
+    r = .value
+}
+
+holder-f64.via-local = (other f64) (r f64) {
+    h = holder-f64.wrap(other)
+    v = h.value-of()
+    r = second-f64(v, other)
+}
+
+second-i64 = (a i64, b i64) (r i64) {
+    r = a
+}
+
+second-f64 = (a f64, b f64) (r f64) {
+    r = a
+}
+
+int-via-local = () (r i64) {
+    r = holder-i64.via-local(3)
+}
+
+float-via-local = () (r f64) {
+    r = holder-f64.via-local(0.5)
+}
+
+local-int = () (r i64) {
+    a = second-i64(4, 5)
+    r = second-i64(a, 6)
+}
+
+local-float = () (r f64) {
+    a = second-f64(1.5, 2.5)
+    r = second-f64(a, 3.5)
+}

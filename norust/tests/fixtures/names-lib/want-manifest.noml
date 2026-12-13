@@ -1,0 +1,36 @@
+; golden — 按 R2NO-TODO 契约独立写定（非工具输出拷贝）
+; P16：items[4] 简单 trait impl 已降级；剩余 2 个 trait impl 保留占位符。
+; output-loc 按 no fmt 规范从 want-out.no 的 begin 标记行号独立计算。
+{
+  schema: 'r2no-manifest/1'
+  input: {
+    file: 'input.rs'
+    syn-serde: '0.3.2'
+  }
+  placeholders: [
+    {
+      id: 'ITEM-0001'
+      kind: 'item'
+      reason: 'trait'
+      rast-path: 'items[7].impl'
+      span: 'unavailable'
+      source-snippet: 'item impl'
+      expected-type: 'unit'
+      output-loc: 'out/names.no:46'
+      status: 'open'
+      hint: 'manual mapping required for impl'
+    },
+    {
+      id: 'ITEM-0002'
+      kind: 'item'
+      reason: 'trait'
+      rast-path: 'items[8].impl'
+      span: 'unavailable'
+      source-snippet: 'item impl'
+      expected-type: 'unit'
+      output-loc: 'out/names.no:57'
+      status: 'open'
+      hint: 'manual mapping required for impl'
+    },
+  ]
+}

@@ -1,0 +1,31 @@
+; P2 测试：emit.build 输出与 want-out.no 逐字一致
+; golden 是按 A 类规则独立写定的规范值，不是拷贝工具输出。
+
+# std/fs
+# norust/tests/assert
+# norust/src/emit
+
+check-fixture = (cname str) {
+    rast-path = 'norust/tests/fixtures/' - cname - '/rast.json'
+    want-path = 'norust/tests/fixtures/' - cname - '/want-out.no'
+
+    got = emit.build(rast-path)
+    b = fs.read-file(want-path)
+    b.len() > 0 -> {
+        s = b.to-str()
+        s: {
+            ok -> assert.assert-str-eq(got, it, cname - ' emit golden')
+
+            -> assert.assert-true(false, cname - ' want-out.no decode')
+        }
+    }
+    b.len() == 0 -> assert.assert-true(false, cname - ' want-out.no missing')
+}
+
+check-fixture('min-fn')
+check-fixture('min-struct')
+check-fixture('names-lib')
+
+assert.summary()
+fcount = assert.failed-count()
+fcount > 0 -> exit(1)

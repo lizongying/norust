@@ -1,0 +1,59 @@
+; rust2no P28 output
+map-filter-sum = (n i64) (r i64) {
+    s = 0
+    (n) > (0) -> {
+        r2no-i0 <- [0..n): {
+            x = r2no-i0
+
+            #{overflow=wrap}
+            r2no-t0 = x + 1
+            r2no-v0 = r2no-t0: {
+                ok -> it
+
+                -> 0
+            }
+            x = r2no-v0
+
+            #{overflow=wrap}
+            r2no-t1 = x % 2
+            r2no-v1 = r2no-t1: {
+                ok -> it
+
+                -> 0
+            }
+            r2no-v2 = r2no-v1 == 0
+            (r2no-v2) -> {
+                v = r2no-v0
+
+                #{overflow=wrap}
+                r2no-t3 = s + v
+                r2no-v3 = r2no-t3: {
+                    ok -> it
+
+                    -> 0
+                }
+                s = r2no-v3
+            }
+        }
+    }
+    r = s
+}
+
+map-collect = (n i64) (r []i64) {
+    r2no-c0 []i64 = with-cap(0)
+    (n) > (0) -> {
+        r2no-i0 <- [0..n): {
+            x = r2no-i0
+
+            #{overflow=wrap}
+            r2no-t0 = x * 2
+            r2no-v0 = r2no-t0: {
+                ok -> it
+
+                -> 0
+            }
+            r2no-c0.push(r2no-v0)
+        }
+    }
+    r = r2no-c0
+}

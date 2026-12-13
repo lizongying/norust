@@ -1,0 +1,36 @@
+; rust2no P28 output
+; r2no: trait Summary -> interface stub (signatures degraded)
+r2no-trait-summary-0 = () {
+}
+
+item {
+    v i64
+}
+
+; r2no: trait impl summary for item -> methods (trait dispatch dropped)
+; r2no: associated type Output -> erased
+
+item.score = () (r i64) {
+    r = .v
+}
+
+total = (v i64) (r i64) {
+    item = item{
+        v: v
+    }
+    r = item.score()
+}
+
+capped = (v i64) (r i64) {
+
+    ; r2no: associated-type where constraint -> erased
+
+    #{overflow=wrap}
+    r2no-t0 = v + 1
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v0
+}

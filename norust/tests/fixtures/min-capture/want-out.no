@@ -1,0 +1,22 @@
+; rust2no P28 output
+acc {
+    base i64
+}
+
+capture-struct = (base i64, x i64) (r i64) {
+    acc = acc{
+        base: base
+    }
+
+    ; r2no: closure f -> inlined at call sites
+    v = x
+
+    #{overflow=wrap}
+    r2no-t1 = acc.base + v
+    r2no-v1 = r2no-t1: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v1
+}

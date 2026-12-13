@@ -1,0 +1,124 @@
+; fixture 溯源 — 解决 _source 全为 input.rs 导致的来源丢失
+; 每个 fixture 的 rast.json 由其 input.rs 经 rust2json 导出（hash 可复现）。
+{
+  min-fn: {
+    crate: 'names'
+    version: '0.14.0'
+    origin: 'src/lib.rs:rand_num'
+    note: '最小函数：借用参数 + range + 方法调用'
+  }
+  min-struct: {
+    crate: 'names'
+    version: '0.14.0'
+    origin: 'src/lib.rs:Generator'
+    note: '最小结构体：泛型 lifetime + 引用字段'
+  }
+  names-lib: {
+    crate: 'names'
+    version: '0.14.0'
+    origin: 'crates.io/names/0.14.0/src/lib.rs'
+    note: '完整 crate：use/const/enum/impl/struct/fn'
+  }
+  bad-schema: {
+    crate: 'names (mutated)'
+    version: '0.14.0'
+    origin: 'min-fn/rast.json with _syn-serde=0.3.1'
+    note: '负向 fixture：人工构造的版本漂移，不从 input.rs 重导'
+  }
+  min-adapters: {
+    crate: 'synthetic'
+    version: '0.1.0'
+    origin: 'tests/fixtures/min-adapters/input.rs'
+    note: '迭代器适配器：for filter / fold / filter+collect 直接降级'
+  }
+  min-generics: {
+    crate: 'synthetic'
+    version: '0.1.0'
+    origin: 'tests/fixtures/min-generics/input.rs'
+    note: '关联类型 trait：trait 定义 + impl（type Output erased）+ 方法调用'
+  }
+  min-capture: {
+    crate: 'synthetic'
+    version: '0.1.0'
+    origin: 'tests/fixtures/min-capture/input.rs'
+    note: '捕获结构体闭包：let 局部 struct + 闭包读字段 + 调用点内联'
+  }
+  min-chains: {
+    crate: 'synthetic'
+    version: '0.1.0'
+    origin: 'tests/fixtures/min-chains/input.rs'
+    note: '迭代器链：map+filter（for）与 map+collect，map 变换必须保留'
+  }
+  min-mono: {
+    crate: 'synthetic'
+    version: '0.1.0'
+    origin: 'tests/fixtures/min-mono/input.rs'
+    note: '真正泛型单态化：identity<T> / nested<T> 按调用点实参 i64 生成 -i64 单态函数'
+  }
+  min-constraints: {
+    crate: 'synthetic'
+    version: '0.1.0'
+    origin: 'tests/fixtures/min-constraints/input.rs'
+    note: '关联类型约束：where T: Summary<Output=i64> 擦除注释 + trait impl 方法降级'
+  }
+  min-more-adapters: {
+    crate: 'synthetic'
+    version: '0.1.0'
+    origin: 'tests/fixtures/min-more-adapters/input.rs'
+    note: '更多迭代器适配器：flat_map（嵌套范围循环）与 zip（双 range 并行推进）'
+  }
+  min-multi-mono: {
+    crate: 'synthetic'
+    version: '0.1.0'
+    origin: 'tests/fixtures/min-multi-mono/input.rs'
+    note: '多类型参数泛型单态化：choose<A,B,C> / apply<A,B> / wrap<A,B> 按调用点推断 i64+f64 组合'
+  }
+  min-multi-inst: {
+    crate: 'synthetic'
+    version: '0.1.0'
+    origin: 'tests/fixtures/min-multi-inst/input.rs'
+    note: '单定义多实例化：twice<T> / wrap2<T> 分别按 i64 与 f64 各发射一份副本，嵌套调用同步选实例'
+  }
+  min-generic-struct: {
+    crate: 'synthetic'
+    version: '0.1.0'
+    origin: 'tests/fixtures/min-generic-struct/input.rs'
+    note: '泛型 struct / impl<T>：Wrapper<T> 按 i64/f64 各发一份 struct，关联函数 new 与方法 get/tag_of 同步单态化'
+  }
+  min-method-mono: {
+    crate: 'synthetic'
+    version: '0.1.0'
+    origin: 'tests/fixtures/min-method-mono/input.rs'
+    note: 'impl 方法体内的泛型调用按实例推断：Holder<T>::combine 内 second<T> 按 i64/f64 各发一份，方法体内 struct 字面量也按实例改名'
+  }
+  min-local-ty: {
+    crate: 'synthetic'
+    version: '0.1.0'
+    origin: 'tests/fixtures/min-local-ty/input.rs'
+    note: '局部变量类型跟踪：let v = h.value_of() 后 second(v, other) 能按 receiver 实例推出 T；顶层 fn 里 let a = second(4,5) 同样可推'
+  }
+  min-expr-ty: {
+    crate: 'synthetic'
+    version: '0.1.0'
+    origin: 'tests/fixtures/min-expr-ty/input.rs'
+    note: '表达式类型推断：字段访问 h.value（类型参数 T 与非泛型 tag）、if 表达式、二元/一元运算、as 转换、let x: T 注解，均能推出实参类型并选对单态后缀'
+  }
+  min-tuple: {
+    crate: 'synthetic'
+    version: '0.1.0'
+    origin: 'tests/fixtures/min-tuple/input.rs'
+    note: '元组降级：Nolang 无元组，let t = (a, b) 只登记元素、let (x, y) = t 直接定义 x/y、t.0/t.1 内联为元素值；期望输出 7/12/51/12/14/3.75 由 rustc -O 独立跑出'
+  }
+  min-tuple-ret: {
+    crate: 'synthetic'
+    version: '0.1.0'
+    origin: 'tests/fixtures/min-tuple-ret/input.rs'
+    note: '多返回值：Rust `fn f() -> (i64, i64)` 发成 Nolang 多出参 `(r0 i64, r1 i64)`，调用点 `x, y = f(...)`（Nolang 原生支持多返回值，x,y = a,b 不是多重赋值）；f64 元素先用 r2no-b<i> 承接再带类型声明，规避 vet declared 表不认多重赋值目标的误报；期望输出 7/7/7/3/3/4/2/16 由 rustc -O 独立跑出'
+  }
+  min-float: {
+    crate: 'synthetic'
+    version: '0.1.0'
+    origin: 'tests/fixtures/min-float/input.rs'
+    note: '浮点溢出声明：每条 f64 算术（含 `+=` 复合赋值、cast 后的除法、for/while 循环内的累加）都必须发 `#{overflow=inf}`，对齐 Rust 的 IEEE-754 行为（不发 option、不 match 解包）；inf/NaN 的打印形式两语言不同（Nolang `+Inf`、Rust `inf`），运行时差分改用同一性比较（inf > 1e20、-inf < -1e20、NaN != NaN）；数值期望 0.25/3.75/0.75/4.5/0.25/1.5/0.75 由 rustc -O 独立跑出'
+  }
+}

@@ -1,0 +1,75 @@
+; rust2no P28 output
+holder-i64 {
+    value i64
+}
+
+holder-f64 {
+    value f64
+}
+
+; r2no: inherent impl holder -> methods (ownership/lifetime degraded)
+holder-i64.wrap = (value i64) (r holder-i64) {
+    r2no-s0 = holder-i64{
+        value: value
+    }
+    r = r2no-s0
+}
+
+holder-i64.value-of = () (r i64) {
+    r = .value
+}
+
+holder-i64.combine = (other i64) (r i64) {
+    r = second-i64(other, other)
+}
+
+holder-i64.wrapped-second = (other i64) (r i64) {
+    h = holder-i64.wrap(other)
+    r = h.value-of()
+}
+
+holder-f64.wrap = (value f64) (r holder-f64) {
+    r2no-s0 = holder-f64{
+        value: value
+    }
+    r = r2no-s0
+}
+
+holder-f64.value-of = () (r f64) {
+    r = .value
+}
+
+holder-f64.combine = (other f64) (r f64) {
+    r = second-f64(other, other)
+}
+
+holder-f64.wrapped-second = (other f64) (r f64) {
+    h = holder-f64.wrap(other)
+    r = h.value-of()
+}
+
+second-i64 = (a i64, b i64) (r i64) {
+    r = b
+}
+
+second-f64 = (a f64, b f64) (r f64) {
+    r = b
+}
+
+int-value = () (r i64) {
+    h = holder-i64.wrap(7)
+    r = h.value-of()
+}
+
+float-value = () (r f64) {
+    h = holder-f64.wrap(1.25)
+    r = h.value-of()
+}
+
+combine-int = () (r i64) {
+    r = holder-i64.combine(9)
+}
+
+wrapped-float = () (r f64) {
+    r = holder-f64.wrapped-second(5.5)
+}

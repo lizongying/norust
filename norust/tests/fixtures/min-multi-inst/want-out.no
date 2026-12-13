@@ -1,0 +1,24 @@
+; rust2no P28 output
+twice-i64 = (x i64) (r i64) {
+    r = x
+}
+
+twice-f64 = (x f64) (r f64) {
+    r = x
+}
+
+wrap2-i64 = (x i64) (r i64) {
+    r = twice-i64(x)
+}
+
+wrap2-f64 = (x f64) (r f64) {
+    r = twice-f64(x)
+}
+
+int-use = () (r i64) {
+    r = wrap2-i64(4)
+}
+
+float-use = () (r f64) {
+    r = wrap2-f64(2.5)
+}

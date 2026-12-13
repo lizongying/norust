@@ -1,0 +1,2209 @@
+; mono.no — Rust 泛型单态化分析（P19 单参数 / P20 多参数 / P21 单定义多实例化）
+;
+; syn-serde 是纯语法树，不含类型信息。这里做受控的类型推断：
+;   1. 收集泛型函数 fname → [A, B, ...] 类型参数、「参数位 → 类型参数下标」与参数类型表。
+;   2. 从调用实参的字面量（int/float/bool/str）得到「类型锚点」。
+;   3. 迭代传播：按调用方每个已推断的「单态实例」扫描函数体，把调用方类型参数换成
+;      具体类型后传播给被调函数；同一定义可出现多个实例（单态组合）。
+;   4. 结果写入扁平表（复合 key，避免 json 数组无 arr-set 的问题）：
+;        MONO-TPARAMS  fname#n → 数量；fname#t<i> → 类型参数名
+;        MONO-PT       fname#p<i> → 该参数位对应的类型参数下标
+;        MONO-PMAP     fname#a<name> → 参数类型（具体类型或类型参数名）
+;        MONO-PC       fname#m → 参数个数
+;        MONO-COMBOS   fname#n → 实例数；fname#c<k> → 'i64|f64' 形式的单态组合
+;        MONO-CTX      发射期上下文（当前函数名 + 当前实例下标）
+;  emit-fn 逐实例发射一个函数副本；expr.emit-call-expr 按同一套规则算调用点后缀。
+
+# std/json
+# std/number
+# norust/src/ir
+
+MONO-TPARAMS = json.new()
+MONO-PT = json.new()
+MONO-PMAP = json.new()
+MONO-PC = json.new()
+MONO-COMBOS = json.new()
+MONO-CTX = json.new()
+MONO-STRUCT-TP = json.new()
+MONO-STRUCT-FM = json.new()
+MONO-STRUCT-COMBOS = json.new()
+MONO-ASSOC-PC = json.new()
+MONO-ASSOC-PMAP = json.new()
+MONO-ASSOC-PT = json.new()
+MONO-ASSOC-START = json.new()
+MONO-FRET = json.new()
+MONO-ASSOC-RET = json.new()
+LOCALS = json.new()
+
+; P26：元组登记表。Nolang 无元组，`let t = (a, b)` 不生成容器，
+; 只记下元素值：TUPLES['owner|k|t#n'] = 元素个数、TUPLES['owner|k|t#<i>'] = 元素值字符串；
+; TUPLE-TY 另存元素类型（key 后缀 '#t<i>'），供 expr-ty 推断 `t.0` 的类型。
+TUPLES = json.new()
+TUPLE-TY = json.new()
+
+; P27：多返回值函数的登记表。Rust `fn f() -> (i64, f64)` 在 Nolang 侧发成多个
+; 出参 `(r0 i64, r1 f64)`，调用点 `x, y = f()`。
+;   RET-TUPLE-N   fname#n → 返回元组的元素个数（>0 才表示是元组返回值）
+;   RET-TUPLE-TY  fname#t<i> → 第 i 个返回元素的 Nolang 类型
+RET-TUPLE-N = json.new()
+RET-TUPLE-TY = json.new()
+
+; node-kind: tagged 节点首 key
+node-kind = (node json) (k str) {
+    k = ''
+    kv = node.obj-key(0)
+    kv: {
+        ok -> k = it
+
+        -> _
+    }
+}
+
+; path-ident: path 节点首段 ident
+path-ident = (node json) (ident str) {
+    ident = ''
+    node-kind(node) == 'path' -> {
+        p = get-child-or(node, 'path')
+        segs = get-child-or(p, 'segments')
+        sv = segs.arr-get(0)
+        sv: {
+            ok -> {
+                seg json = it
+                ident = get-str-or(seg, 'ident', '')
+            }
+
+            -> _
+        }
+    }
+}
+
+; get-str-or: 安全读字符串字段
+get-str-or = (node json, key str, fallback str) (v str) {
+    v = fallback
+    got = node.get-str(key)
+    got: {
+        ok -> v = it
+
+        -> _
+    }
+}
+
+; get-child-or: 安全读子 json
+get-child-or = (node json, key str) (v json) {
+    v = json.new()
+    got = node.get(key)
+    got: {
+        ok -> v = it
+
+        -> _
+    }
+}
+
+; normalize-name: Rust ident → Nolang 名称
+normalize-name = (s str) (out str) {
+    lower = s.to-lower()
+    out = lower.replace-str('_', '-')
+}
+
+; ty-from-ident: 标量类型名 → Nolang 类型名
+ty-from-ident = (name str) (t str) {
+    t = 'str'
+    name == 'bool' -> t = 'bool'
+    name == 'u8' || name == 'u16' || name == 'u32' || name == 'u64' || name == 'usize' -> t = 'i64'
+    name == 'i8' || name == 'i16' || name == 'i32' || name == 'i64' || name == 'isize' -> t = 'i64'
+    name == 'f32' || name == 'f64' -> t = 'f64'
+}
+
+; map-str: 安全读扁平表
+map-str = (m json, key str) (v str) {
+    v = ''
+    g = m.get-str(key)
+    g: {
+        ok -> v = it
+
+        -> _
+    }
+}
+
+; key-of: 复合表 key（fname 前缀 + 后缀）
+key-of = (fname str, tag str, i i64) (k str) {
+    k = fname - '#' - tag - i.to-str()
+}
+
+; count-of: fn 的类型参数数量（0 表示非泛型）
+count-of = (fname str) (n i64) {
+    n = 0
+    sv = map-str(MONO-TPARAMS, fname - '#n')
+    sv != '' -> {
+        v = sv.to-i64()
+        v: {
+            ok -> n = it
+
+            -> _
+        }
+    }
+}
+
+; param-count: fn 的参数个数
+param-count = (fname str) (n i64) {
+    n = 0
+    g = MONO-PC.get-i64(fname - '#m')
+    g: {
+        ok -> n = it
+
+        -> _
+    }
+}
+
+; tparam-at: 第 i 个类型参数名
+tparam-at = (fname str, i i64) (t str) {
+    t = map-str(MONO-TPARAMS, key-of(fname, 't', i))
+}
+
+; param-tparam: 第 i 个参数位对应的类型参数下标（空串表示不是类型参数）
+param-tparam = (fname str, i i64) (t str) {
+    t = map-str(MONO-PT, key-of(fname, 'p', i))
+}
+
+; pmap-type: 参数名 → 类型（具体类型或类型参数名）
+pmap-type = (fname str, pname str) (t str) {
+    t = map-str(MONO-PMAP, fname - '#a' - pname)
+}
+
+; combo-count: 已登记的实例数
+combo-count = (fname str) (n i64) {
+    n = 0
+    sv = map-str(MONO-COMBOS, fname - '#n')
+    sv != '' -> {
+        v = sv.to-i64()
+        v: {
+            ok -> n = it
+
+            -> _
+        }
+    }
+}
+
+; combo-join: 第 k 个实例的 'i64|f64' 形式（空串表示不存在）
+combo-join = (fname str, k i64) (j str) {
+    j = map-str(MONO-COMBOS, key-of(fname, 'c', k))
+}
+
+; combo-type: 第 k 个实例中第 i 个类型参数的具体类型
+combo-type = (fname str, k i64, i i64) (t str) {
+    t = ''
+    j = combo-join(fname, k)
+    j != '' -> {
+        parts = j.split('|')
+        n = parts.len()
+        i < n -> {
+            pv = parts[i]
+            pv: {
+                ok -> t = it
+
+                -> _
+            }
+        }
+    }
+}
+
+; index-of: 类型参数名在 fname 的下标（返回 count 表示不是类型参数）
+index-of = (fname str, ident str) (idx i64) {
+    n = count-of(fname)
+    idx = n
+    i = 0
+    (i < n) {
+        tp = tparam-at(fname, i)
+        tp == ident && idx == n -> idx = i
+        i = ir.inc(i)
+    }
+}
+
+; find-combo: 已存在相同组合则返回其下标，否则返回实例数
+find-combo = (fname str, joined str) (idx i64) {
+    n = combo-count(fname)
+    idx = n
+    i = 0
+    (i < n) {
+        combo-join(fname, i) == joined && idx == n -> idx = i
+        i = ir.inc(i)
+    }
+}
+
+; add-combo: 追加一个实例（去重）
+add-combo = (fname str, joined str) {
+    n = combo-count(fname)
+    find-combo(fname, joined) == n -> {
+        MONO-COMBOS.set-str(key-of(fname, 'c', n), joined)
+        MONO-COMBOS.set-str(fname - '#n', ir.inc(n).to-str())
+    }
+}
+
+; suffix-of: 'i64|f64' → '-i64-f64'
+suffix-of = (joined str) (s str) {
+    s = ''
+    joined == '' -> return
+    parts = joined.split('|')
+    n = parts.len()
+    i = 0
+    (i < n) {
+        s.push-str('-')
+        pv = parts[i]
+        pv: {
+            ok -> s.push-str(it)
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; combo-suffix: 第 k 个实例的名字后缀
+combo-suffix = (fname str, k i64) (s str) {
+    s = suffix-of(combo-join(fname, k))
+}
+
+; set-context / cur-owner / cur-k：发射期上下文（emit-fn 每个实例设置一次）
+set-context = (fname str, k i64) {
+    MONO-CTX.set-str('fn', fname)
+    MONO-CTX.set-str('k', k.to-str())
+    MONO-CTX.set-str('assoc', '')
+}
+
+; set-method-context: impl 方法发射期上下文（额外记录 'sname.method' 参数表）
+set-method-context = (sname str, k i64, mname str) {
+    MONO-CTX.set-str('fn', sname)
+    MONO-CTX.set-str('k', k.to-str())
+    a = ''
+    a.push-str(sname)
+    a.push-str('.')
+    a.push-str(mname)
+    MONO-CTX.set-str('assoc', a)
+}
+
+; cur-assoc: 当前方法 key（'sname.method'），非方法上下文为空串
+cur-assoc = () (s str) {
+    s = map-str(MONO-CTX, 'assoc')
+}
+
+cur-owner = () (fname str) {
+    fname = map-str(MONO-CTX, 'fn')
+}
+
+cur-k = () (k i64) {
+    k = 0
+    sv = map-str(MONO-CTX, 'k')
+    sv != '' -> {
+        v = sv.to-i64()
+        v: {
+            ok -> k = it
+
+            -> _
+        }
+    }
+}
+
+; retype: fn 内类型节点 → 具体类型（类型参数 / 泛型 struct 实例 / 原 base）
+retype = (node json, fname str, k i64, base str) (t str) {
+    t = base
+    ident = path-ident(node)
+    ident == '' -> return
+    sn = normalize-name(ident)
+    struct-tp-count(sn) > 0 -> {
+        t = struct-inst-name-of(node, fname, k, 'fn')
+        return
+    }
+    n = count-of(fname)
+    n == 0 -> return
+    j = index-of(fname, ident)
+    j == n -> return
+    ty = combo-type(fname, k, j)
+    ty != '' -> t = ty
+}
+
+; arg-ty: 推断实参节点类型；返回具体 Nolang ty（i64/f64/bool/str）或空串
+; owner + k 为调用方函数与其单态实例下标。
+arg-ty = (arg json, owner str, k i64) (t str) {
+    t = ''
+    key = node-kind(arg)
+    key == 'lit' -> {
+        lit = get-child-or(arg, 'lit')
+        ik = lit.obj-key(0)
+        ik: {
+            ok -> {
+                lk = it
+                lk == 'int' -> t = 'i64'
+                lk == 'float' -> t = 'f64'
+                lk == 'bool' -> t = 'bool'
+                lk == 'str' -> t = 'str'
+            }
+
+            -> _
+        }
+    }
+    key == 'path' -> {
+        ident = path-ident(arg)
+        ident != '' -> {
+            pt = pmap-type(owner, ident)
+            pt == '' -> {
+                ac = cur-assoc()
+                ac != '' -> pt = map-str(MONO-ASSOC-PMAP, ac - '#a' - ident)
+            }
+            pt == '' -> {
+                lt, lb, lk = local-of(owner, k, ident)
+                lt != '' -> t = lt
+            }
+            pt != '' -> {
+                n = count-of(owner)
+                n == 0 -> {
+
+                    ; 方法体内部：owner 是 struct 名，类型参数取该实例的具体类型
+                    sn = struct-tp-count(owner)
+                    j = struct-index-of(owner, pt)
+                    j == sn -> t = pt
+                    j != sn -> t = struct-combo-type(owner, k, j)
+                }
+                n > 0 -> {
+                    j = index-of(owner, pt)
+                    j == n -> t = pt
+                    j != n -> t = combo-type(owner, k, j)
+                }
+            }
+        }
+    }
+}
+
+; collect-item: 按 item tag 分发
+collect-item = (item json) {
+    kind = node-kind(item)
+    kind == 'fn' -> collect-fn(item)
+    kind == 'struct' -> collect-struct(item)
+    kind == 'impl' -> collect-impl(item)
+}
+
+; collect-fn: 登记泛型函数的类型参数、参数位映射与参数类型表
+collect-fn = (item json) {
+    f = get-child-or(item, 'fn')
+    fname = normalize-name(get-str-or(f, 'ident', ''))
+    tpn = 0
+    g = f.get('generics')
+    g: {
+        ok -> {
+            gen json = it
+            params = get-child-or(gen, 'params')
+            pn = params.arr-len()
+            i = 0
+            (i < pn) {
+                pv = params.arr-get(i)
+                pv: {
+                    ok -> {
+                        p json = it
+                        tv = p.get('type')
+                        tv: {
+                            ok -> {
+                                tj json = it
+                                ident = get-str-or(tj, 'ident', '')
+                                ident != '' -> {
+                                    MONO-TPARAMS.set-str(key-of(fname, 't', tpn), ident)
+                                    tpn = ir.inc(tpn)
+                                }
+                            }
+
+                            -> _
+                        }
+                    }
+
+                    -> _
+                }
+                i = ir.inc(i)
+            }
+        }
+
+        -> _
+    }
+    tpn > 0 -> MONO-TPARAMS.set-str(fname - '#n', tpn.to-str())
+    inputs = get-child-or(f, 'inputs')
+    cnt = inputs.arr-len()
+    MONO-PC.set-i64(fname - '#m', cnt)
+    j = 0
+    (j < cnt) {
+        iv = inputs.arr-get(j)
+        iv: {
+            ok -> {
+                typed = get-child-or(it, 'typed')
+                pat = get-child-or(typed, 'pat')
+                idn = get-child-or(pat, 'ident')
+                pname = get-str-or(idn, 'ident', '')
+                ty = get-child-or(typed, 'ty')
+                tid = path-ident(ty)
+                tid == '' -> tid = get-str-or(ty, 'path', '')
+                pname != '' && tid != '' -> {
+                    tp = index-of(fname, tid)
+                    tp == tpn -> MONO-PMAP.set-str(fname - '#a' - pname, ty-from-ident(tid))
+                    tp != tpn -> {
+                        MONO-PMAP.set-str(fname - '#a' - pname, tid)
+                        MONO-PT.set-str(key-of(fname, 'p', j), tp.to-str())
+                    }
+                }
+            }
+
+            -> _
+        }
+        j = ir.inc(j)
+    }
+    MONO-FRET.set-str(fname - '#r', ret-ident(f))
+    collect-ret-tuple(f, fname)
+}
+
+; collect-ret-tuple: 登记 `fn f() -> (T0, T1, ...)` 的元数个数与元素类型
+collect-ret-tuple = (f json, fname str) {
+    ov = f.get('output')
+    ov: {
+        ok -> {
+            o json = it
+            node-kind(o) == 'tuple' -> {
+                elems = expr-elems(o)
+                n = elems.arr-len()
+                n > 0 -> {
+                    RET-TUPLE-N.set-i64(fname - '#n', n)
+                    i = 0
+                    (i < n) {
+                        ev = elems.arr-get(i)
+                        ev: {
+                            ok -> {
+                                e json = it
+                                ety = ret-elem-ty(e)
+                                ety != '' -> RET-TUPLE-TY.set-str(tuple-suffix2(fname, i), ety)
+                            }
+
+                            err -> _
+
+                            nil -> _
+                        }
+                        i = ir.inc(i)
+                    }
+                }
+            }
+        }
+
+        err -> _
+
+        nil -> _
+    }
+}
+
+; ret-elem-ty: 返回元组的单个元素类型 → Nolang 类型名（未知返回空串，避免误判）
+ret-elem-ty = (node json) (t str) {
+    t = ''
+    id = path-ident(node)
+    id != '' -> t = scalar-ty(id)
+}
+
+; tuple-suffix2: 'fname#t<i>'（多返回值表专用，避免与元组绑定表串味）
+tuple-suffix2 = (fname str, i i64) (s str) {
+    s = ''
+    s.push-str(fname)
+    s.push-str('#t')
+    s.push-str(i.to-str())
+}
+
+; ret-ident: fn 的输出类型 ident（unit / 非 path 类型返回空串）
+ret-ident = (f json) (r str) {
+    r = ''
+    ov = f.get('output')
+    ov: {
+        ok -> {
+            o json = it
+            r = path-ident(o)
+        }
+
+        err -> r = ''
+
+        nil -> r = ''
+    }
+}
+
+; collect-generics: 第一遍，登记所有 fn
+collect-generics = (items json) {
+    n = items.arr-len()
+    i = 0
+    (i < n) {
+        iv = items.arr-get(i)
+        iv: {
+            ok -> {
+                item json = it
+                collect-item(item)
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; callee-joined: 用实参类型算出被调函数的单态组合 'i64|f64'；不完整时 ok=false
+callee-joined = (callee str, args json, owner str, k i64) (joined str, ok bool) {
+    joined = ''
+    ok = false
+    n = count-of(callee)
+    n > 0 -> {
+        m = param-count(callee)
+        slots = json.new()
+        all = true
+        i = 0
+        (i < m) {
+            pt = param-tparam(callee, i)
+            pt != '' -> {
+                av = args.arr-get(i)
+                av: {
+                    ok -> {
+                        arg json = it
+                        ty = arg-ty(arg, owner, k)
+                        ty != '' -> slots.set-str('s' - pt, ty)
+                        ty == '' -> all = false
+                    }
+
+                    -> all = false
+                }
+            }
+            i = ir.inc(i)
+        }
+        all -> {
+            j = 0
+            has = true
+            (j < n) {
+                ty = map-str(slots, 's' - j.to-str())
+                ty == '' -> has = false
+                ty != '' -> {
+                    joined.push-str('|')
+                    joined.push-str(ty)
+                }
+                j = ir.inc(j)
+            }
+            has -> {
+                joined = joined.slice(1, joined.len())
+                ok = true
+            }
+        }
+    }
+}
+
+; record-call: 若节点是 call 且被调函数是泛型，登记其单态组合
+record-call = (node json, owner str, k i64) {
+    node-kind(node) == 'call' -> {
+        c = get-child-or(node, 'call')
+        func = get-child-or(c, 'func')
+        callee = path-ident(func)
+        callee != '' && count-of(callee) > 0 -> {
+            args = get-child-or(c, 'args')
+            joined, ok = callee-joined(callee, args, owner, k)
+            ok -> add-combo(callee, joined)
+        }
+    }
+}
+
+; ===== P24：局部变量类型表 =====
+;
+; P23 之后方法体内的泛型调用能推断，但 `let v = h.value_of(); second(v, other)` 里的 v
+; 推不出类型（arg-ty 只认字面量与参数）。这里维护「作用域 → 变量名 → 类型」：
+;   LOCALS  key = 'owner|k|name'（owner 为 fn 名或 struct 名，k 为单态实例下标）
+;   附加 'key#b' → struct 基名、'key#k' → 实例下标（用于继续推 receiver 的返回类型）
+; 扫描期由 scan-stmt 写，发射期由 expr.emit-let-stmt 写；两期共用同一套 expr-ty。
+
+; scope-key: 局部变量作用域 key
+scope-key = (owner str, k i64) (s str) {
+    s = ''
+    s.push-str(owner)
+    s.push-str('|')
+    s.push-str(k.to-str())
+}
+
+; local-key: 作用域 + 变量名
+local-key = (owner str, k i64, name str) (s str) {
+    s = ''
+    s.push-str(scope-key(owner, k))
+    s.push-str('|')
+    s.push-str(normalize-name(name))
+}
+
+; local-of: 查局部变量类型（ty 空串表示未知）
+local-of = (owner str, k i64, ident str) (ty str, base str, kk i64) {
+    key = local-key(owner, k, ident)
+    ty = map-str(LOCALS, key)
+    base = map-str(LOCALS, key - '#b')
+    kk = 0
+    g = LOCALS.get-i64(key - '#k')
+    g: {
+        ok -> kk = it
+
+        err -> _
+
+        nil -> _
+    }
+}
+
+; note-local-at: 记下局部变量类型（推断失败忽略）
+note-local-at = (name str, node json, owner str, k i64) {
+    ty, base, kk = expr-ty(node, owner, k, 0)
+    ty != '' -> {
+        key = local-key(owner, k, name)
+        LOCALS.set-str(key, ty)
+        LOCALS.set-str(key - '#b', base)
+        LOCALS.set-i64(key - '#k', kk)
+    }
+}
+
+; note-local: 发射期版本（用 MONO-CTX 的当前函数上下文）
+note-local = (name str, node json) {
+    owner = cur-owner()
+    owner != '' -> note-local-at(name, node, owner, cur-k())
+}
+
+; note-local-let: 发射期版本，优先采用 `let x: T` 的显式注解
+note-local-let = (name str, l json, node json) {
+    owner = cur-owner()
+    owner != '' -> {
+        k = cur-k()
+        at = scalar-ty(pat-ann(l))
+        at != '' -> put-local(name, at, owner, k)
+        at == '' -> note-local-at(name, node, owner, k)
+    }
+}
+
+; put-local: 直接登记局部变量类型（无 struct 实例信息）
+put-local = (name str, ty str, owner str, k i64) {
+    ty == '' -> return
+    key = local-key(owner, k, name)
+    LOCALS.set-str(key, ty)
+    LOCALS.set-str(key - '#b', '')
+    LOCALS.set-i64(key - '#k', 0)
+}
+
+; pat-ann: let pat 的显式类型注解 ident（`let x: i64 = ...`；无注解返回空串）
+pat-ann = (l json) (t str) {
+    t = ''
+    pat = get-child-or(l, 'pat')
+    tv = pat.get('type')
+    tv: {
+        ok -> {
+            tp json = it
+            t = path-ident(get-child-or(tp, 'ty'))
+        }
+
+        err -> _
+
+        nil -> _
+    }
+}
+
+; let-name: let 语句绑定的变量名（支持 `x` 与 `x: T` 两种 pat）
+let-name = (l json) (n str) {
+    pat = get-child-or(l, 'pat')
+    n = get-str-or(get-child-or(pat, 'ident'), 'ident', '')
+    n == '' -> {
+        inner = get-child-or(get-child-or(pat, 'type'), 'pat')
+        n = get-str-or(get-child-or(inner, 'ident'), 'ident', '')
+    }
+}
+
+; ===== P26：元组降级（Nolang 无元组） =====
+;
+; `let t = (a, b)` 不生成容器，只把元素值登记进 TUPLES；
+; `let (x, y) = t` 与字段 `t.0` 都退化成直接使用元素值（等价于直接定义 x、y）。
+
+; tuple-suffix: 复合 key = base + '#' + 后缀
+tuple-suffix = (base str, suf str) (s str) {
+    s = ''
+    s.push-str(base)
+    s.push-str('#')
+    s.push-str(suf)
+}
+
+; tuple-key: 元组绑定 key（与局部变量同作用域）
+tuple-key = (owner str, k i64, name str) (s str) {
+    s = local-key(owner, k, name)
+}
+
+; tuple-set-at: 登记元组的元素值（elems 为元素值字符串数组）
+tuple-set-at = (name str, elems json, owner str, k i64) {
+    key = tuple-key(owner, k, name)
+    n = elems.arr-len()
+    TUPLES.set-i64(tuple-suffix(key, 'n'), n)
+    i = 0
+    (i < n) {
+        ev = elems.arr-get(i)
+        ev: {
+            ok -> {
+                v json = it
+                vs = v.str()
+                vs: {
+                    ok -> {
+                        sval str = it
+                        TUPLES.set-str(tuple-suffix(key, i.to-str()), sval)
+                    }
+
+                    err -> _
+
+                    nil -> _
+                }
+            }
+
+            err -> _
+
+            nil -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; tuple-len-at: 元组元素个数（未登记返回 0）
+tuple-len-at = (name str, owner str, k i64) (n i64) {
+    n = 0
+    g = TUPLES.get-i64(tuple-suffix(tuple-key(owner, k, name), 'n'))
+    g: {
+        ok -> n = it
+
+        err -> _
+
+        nil -> _
+    }
+}
+
+; tuple-at-at: 第 i 个元素值（未登记返回空串）
+tuple-at-at = (name str, i i64, owner str, k i64) (v str) {
+    v = map-str(TUPLES, tuple-suffix(tuple-key(owner, k, name), i.to-str()))
+}
+
+; put-tuple-ty: 登记第 i 个元素的类型（推断失败忽略）
+put-tuple-ty = (name str, i i64, ty str, owner str, k i64) {
+    ty != '' -> {
+        tk = ''
+        tk.push-str('t')
+        tk.push-str(i.to-str())
+        TUPLE-TY.set-str(tuple-suffix(tuple-key(owner, k, name), tk), ty)
+    }
+}
+
+; tuple-ty-at: 第 i 个元素的类型（未知返回空串）
+tuple-ty-at = (name str, i i64, owner str, k i64) (t str) {
+    tk = ''
+    tk.push-str('t')
+    tk.push-str(i.to-str())
+    t = map-str(TUPLE-TY, tuple-suffix(tuple-key(owner, k, name), tk))
+}
+
+; expr-elems: tuple 表达式的元素数组（非 tuple 返回空数组）
+expr-elems = (node json) (arr json) {
+    arr = json.new()
+    node-kind(node) == 'tuple' -> {
+        tnode = get-child-or(node, 'tuple')
+        arr = get-child-or(tnode, 'elems')
+    }
+}
+
+; note-tuple-types: 扫描期登记 `let t = (e0, e1)` 的元素类型
+note-tuple-types = (name str, node json, owner str, k i64) {
+    elems = expr-elems(node)
+    n = elems.arr-len()
+    i = 0
+    (i < n) {
+        ev = elems.arr-get(i)
+        ev: {
+            ok -> {
+                e json = it
+                ty, base, kk = expr-ty(e, owner, k, 0)
+                put-tuple-ty(name, i, ty, owner, k)
+            }
+
+            err -> _
+
+            nil -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; pat-tuple-elems: 元组模式 `let (a, b)` 的元素 pat 数组（非 tuple 模式返回空数组）
+pat-tuple-elems = (pat json) (arr json) {
+    arr = json.new()
+    p = pat
+    tv = pat.get('type')
+    tv: {
+        ok -> {
+            tp json = it
+            p = get-child-or(tp, 'pat')
+        }
+
+        err -> _
+
+        nil -> _
+    }
+    qv = p.get('tuple')
+    qv: {
+        ok -> {
+            tq json = it
+            arr = get-child-or(tq, 'elems')
+        }
+
+        err -> _
+
+        nil -> _
+    }
+}
+
+; pat-ident-at: pat 数组第 i 项的绑定名（非 ident 绑定返回空串）
+pat-ident-at = (arr json, i i64) (n str) {
+    n = ''
+    ev = arr.arr-get(i)
+    ev: {
+        ok -> {
+            p json = it
+            n = get-str-or(get-child-or(p, 'ident'), 'ident', '')
+            n == '' -> {
+                inner = get-child-or(get-child-or(p, 'type'), 'pat')
+                n = get-str-or(get-child-or(inner, 'ident'), 'ident', '')
+            }
+        }
+
+        err -> _
+
+        nil -> _
+    }
+}
+
+; field-index: `t.0` 形态字段访问的下标（普通字段名返回 -1）
+field-index = (f json) (i i64) {
+    i = -1
+    g = f.get-i64('index')
+    g: {
+        ok -> i = it
+
+        err -> _
+
+        nil -> _
+    }
+}
+
+; tuple-set: 发射期登记元组元素值（用 MONO-CTX 当前上下文）
+tuple-set = (name str, elems json) {
+    owner = cur-owner()
+    owner != '' -> tuple-set-at(name, elems, owner, cur-k())
+}
+
+; tuple-len: 发射期元素个数
+tuple-len = (name str) (n i64) {
+    n = 0
+    owner = cur-owner()
+    owner != '' -> n = tuple-len-at(name, owner, cur-k())
+}
+
+; tuple-at: 发射期取元素值
+tuple-at = (name str, i i64) (v str) {
+    v = ''
+    owner = cur-owner()
+    owner != '' -> v = tuple-at-at(name, i, owner, cur-k())
+}
+
+; tuple-ty: 发射期取元素类型
+tuple-ty = (name str, i i64) (t str) {
+    t = ''
+    owner = cur-owner()
+    owner != '' -> t = tuple-ty-at(name, i, owner, cur-k())
+}
+
+; note-local-ty: 发射期按已知类型登记局部变量
+note-local-ty = (name str, ty str) {
+    owner = cur-owner()
+    owner != '' -> put-local(name, ty, owner, cur-k())
+}
+
+; note-destructured: `let (x, y) = ...` 扫描期给绑定名登记类型
+note-destructured = (elems json, iexpr json, owner str, k i64) {
+    en = elems.arr-len()
+    ikind = node-kind(iexpr)
+    ikind == 'tuple' -> {
+        src = expr-elems(iexpr)
+        i = 0
+        (i < en) {
+            ev = src.arr-get(i)
+            ev: {
+                ok -> {
+                    e json = it
+                    ty, base, kk = expr-ty(e, owner, k, 0)
+                    nm = pat-ident-at(elems, i)
+                    nm != '' -> put-local(nm, ty, owner, k)
+                }
+
+                -> _
+            }
+            i = ir.inc(i)
+        }
+    }
+    ikind == 'path' -> {
+        tname = path-ident(iexpr)
+        i = 0
+        (i < en) {
+            nm = pat-ident-at(elems, i)
+            nm != '' -> {
+                ty = tuple-ty-at(tname, i, owner, k)
+                put-local(nm, ty, owner, k)
+            }
+            i = ir.inc(i)
+        }
+    }
+    ikind == 'call' -> {
+        callee = call-fn-name(iexpr)
+        cn = ret-tuple-count(callee)
+        cn > 0 -> {
+            i = 0
+            (i < en) {
+                nm = pat-ident-at(elems, i)
+                nm != '' -> put-local(nm, ret-tuple-ty(callee, i), owner, k)
+                i = ir.inc(i)
+            }
+        }
+    }
+}
+
+; ===== P27：多返回值（Rust 返回元组的函数）=====
+;
+; call-fn-name: 调用节点的被调基名（仅单段 path 直接调用；`.method()` 返回空串）
+call-fn-name = (node json) (name str) {
+    name = ''
+    node-kind(node) == 'call' -> {
+        c = get-child-or(node, 'call')
+        func = get-child-or(c, 'func')
+        node-kind(func) == 'path' -> {
+            segs = get-child-or(get-child-or(func, 'path'), 'segments')
+            n = segs.arr-len()
+            n == 1 -> name = normalize-name(path-ident(func))
+        }
+    }
+}
+
+; ret-tuple-count: 函数返回元组的元素个数（0 = 非元组返回值 / 未知函数）
+ret-tuple-count = (fname str) (n i64) {
+    n = 0
+    fname != '' -> {
+        g = RET-TUPLE-N.get-i64(fname - '#n')
+        g: {
+            ok -> n = it
+
+            err -> _
+
+            nil -> _
+        }
+    }
+}
+
+; ret-tuple-ty: 第 i 个返回元素的 Nolang 类型（未知返回空串）
+ret-tuple-ty = (fname str, i i64) (t str) {
+    t = ''
+    fname != '' -> t = map-str(RET-TUPLE-TY, tuple-suffix2(fname, i))
+}
+
+; call-ret-tuple-count: 调用表达式 → 被调函数返回元数个数
+call-ret-tuple-count = (node json) (n i64) {
+    n = ret-tuple-count(call-fn-name(node))
+}
+
+; note-call-tuple: 扫描期登记 `let t = f(...)`（f 返回元组）的元素类型
+note-call-tuple = (name str, node json, owner str, k i64) {
+    callee = call-fn-name(node)
+    n = ret-tuple-count(callee)
+    i = 0
+    (i < n) {
+        put-tuple-ty(name, i, ret-tuple-ty(callee, i), owner, k)
+        i = ir.inc(i)
+    }
+}
+
+; note-call-tuple-here: 发射期版本（用 MONO-CTX 的当前函数上下文）
+note-call-tuple-here = (name str, node json) {
+    owner = cur-owner()
+    owner != '' -> note-call-tuple(name, node, owner, cur-k())
+}
+
+; last-expr-node: stmt 数组里最后一条 stmt 的表达式节点（用于 if 分支类型）
+last-expr-node = (stmts json, n i64) (node json, ok bool) {
+    node = json.new()
+    ok = false
+    i = 0
+    (i < n) {
+        sv = stmts.arr-get(i)
+        sv: {
+            ok -> {
+                stmt json = it
+                kv = node-kind(stmt)
+                kv == 'expr' -> {
+                    arr = get-child-or(stmt, 'expr')
+                    ev = arr.arr-get(0)
+                    ev: {
+                        ok -> {
+                            node = it
+                            ok = true
+                        }
+
+                        err -> _
+
+                        nil -> _
+                    }
+                }
+                kv != 'expr' -> {
+                    node = json.new()
+                    ok = false
+                }
+            }
+
+            err -> _
+
+            nil -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; part-of: 'i64|f64' 的第 j 段
+part-of = (joined str, j i64) (t str) {
+    t = ''
+    joined == '' -> return
+    parts = joined.split('|')
+    n = parts.len()
+    j < n -> {
+        pv = parts[j]
+        pv: {
+            ok -> t = it
+
+            err -> _
+
+            nil -> _
+        }
+    }
+}
+
+; struct-method-of: `Wrapper::new` 形态 path 的第二段 ident
+struct-method-of = (node json) (m str) {
+    m = ''
+    node-kind(node) == 'path' -> {
+        segs = get-child-or(get-child-or(node, 'path'), 'segments')
+        sv = segs.arr-get(1)
+        sv: {
+            ok -> {
+                seg json = it
+                m = normalize-name(get-str-or(seg, 'ident', ''))
+            }
+
+            err -> _
+
+            nil -> _
+        }
+    }
+}
+
+; expr-ty: 受控表达式类型推断（深度上限 8）
+; 返回 (ty, base, kk)：ty 为 Nolang 类型名；base/kk 表示该值是泛型 struct 的某个实例
+expr-ty = (node json, owner str, k i64, depth i64) (ty str, base str, kk i64) {
+    ty = ''
+    base = ''
+    kk = 0
+    depth >= 8 -> return
+    key = node-kind(node)
+    key == 'lit' -> {
+        lit = get-child-or(node, 'lit')
+        ik = lit.obj-key(0)
+        ik: {
+            ok -> {
+                lk = it
+                lk == 'int' -> ty = 'i64'
+                lk == 'float' -> ty = 'f64'
+                lk == 'bool' -> ty = 'bool'
+                lk == 'str' -> ty = 'str'
+            }
+
+            err -> _
+
+            nil -> _
+        }
+    }
+    key == 'path' -> {
+        ident = path-ident(node)
+
+        ; 方法体内的 self 就是当前 struct 的实例（owner 为 struct 名，k 为实例下标）
+        ident == 'self' -> {
+            owner != '' -> {
+                ty = struct-inst-name(owner, k)
+                base = owner
+                kk = k
+            }
+        }
+        ident != '' && ident != 'self' -> {
+            lt, lb, lki = local-of(owner, k, ident)
+            lt != '' -> {
+                ty = lt
+                base = lb
+                kk = lki
+            }
+            lt == '' -> {
+                pt = pmap-type(owner, ident)
+                pt == '' -> {
+                    ac = cur-assoc()
+                    ac != '' -> pt = map-str(MONO-ASSOC-PMAP, ac - '#a' - ident)
+                }
+                pt != '' -> {
+                    nf = count-of(owner)
+                    nf == 0 -> {
+                        sn = struct-tp-count(owner)
+                        j = struct-index-of(owner, pt)
+                        j != sn -> {
+                            ty = struct-combo-type(owner, k, j)
+                            base = owner
+                            kk = k
+                        }
+                        j == sn -> ty = ty-from-ident(pt)
+                    }
+                    nf > 0 -> {
+                        j = index-of(owner, pt)
+                        j != nf -> ty = combo-type(owner, k, j)
+                        j == nf -> ty = ty-from-ident(pt)
+                    }
+                }
+            }
+        }
+    }
+    key == 'call' -> {
+        c = get-child-or(node, 'call')
+        func = get-child-or(c, 'func')
+        args = get-child-or(c, 'args')
+        sname = struct-name-of(func)
+        sname != '' -> {
+            mname = struct-method-of(func)
+            mname != '' -> {
+                joined, ok = assoc-joined(sname, mname, args, owner, k)
+                ok -> {
+                    ty = sname
+                    ty.push-str(suffix-of(joined))
+                    base = sname
+                    kk = struct-find-combo(sname, joined)
+                }
+            }
+        }
+        sname == '' -> {
+            callee = path-ident(func)
+            callee != '' -> {
+                ret = map-str(MONO-FRET, callee - '#r')
+                ret != '' -> {
+                    nf = count-of(callee)
+                    nf == 0 -> ty = ty-from-ident(ret)
+                    nf > 0 -> {
+                        j = index-of(callee, ret)
+                        j == nf -> ty = ty-from-ident(ret)
+                        j != nf -> {
+                            joined, ok = callee-joined(callee, args, owner, k)
+                            ok -> ty = part-of(joined, j)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    key == 'method_call' -> {
+        mc = get-child-or(node, 'method_call')
+        recv = get-child-or(mc, 'receiver')
+        rty, rbase, rk = expr-ty(recv, owner, k, ir.inc(depth))
+        rbase != '' -> {
+            mname = normalize-name(get-str-or(mc, 'method', ''))
+            mname != '' -> {
+                ret = map-str(MONO-ASSOC-RET, rbase - '.' - mname - '#r')
+                ret == 'Self' -> {
+                    ty = struct-inst-name(rbase, rk)
+                    base = rbase
+                    kk = rk
+                }
+                ret != '' && ret != 'Self' -> {
+                    sn = struct-tp-count(rbase)
+                    j = struct-index-of(rbase, ret)
+                    j != sn -> ty = struct-combo-type(rbase, rk, j)
+                    j == sn -> ty = ty-from-ident(ret)
+                }
+            }
+        }
+    }
+
+    ; ===== P25：字段访问 / 条件 / 一元 / 二元 / 强制转换 =====
+    key == 'field' -> {
+        fnode = get-child-or(node, 'field')
+        fidx = field-index(fnode)
+
+        ; P26：`t.0` / `t.1` 取元组元素类型
+        fidx >= 0 -> {
+            bident = path-ident(get-child-or(fnode, 'base'))
+            bident != '' -> ty = tuple-ty-at(bident, fidx, owner, k)
+        }
+        fidx < 0 -> {
+            base-node = get-child-or(fnode, 'base')
+            fname = normalize-name(get-str-or(fnode, 'ident', ''))
+            bbase = ''
+            bbk = 0
+            path-ident(base-node) == 'self' -> {
+                owner != '' -> {
+                    bbase = owner
+                    bbk = k
+                }
+            }
+            path-ident(base-node) != 'self' -> {
+                bt, bb, bk = expr-ty(base-node, owner, k, ir.inc(depth))
+                bbase = bb
+                bbk = bk
+            }
+            bbase != '' && fname != '' -> {
+                ft = struct-field-ty(bbase, fname)
+                ft != '' -> {
+                    sn = struct-tp-count(bbase)
+                    j = struct-index-of(bbase, ft)
+                    j != sn -> ty = struct-combo-type(bbase, bbk, j)
+                    j == sn -> ty = scalar-ty(ft)
+                }
+            }
+        }
+    }
+    key == 'if' -> {
+        inode = get-child-or(node, 'if')
+        tb = get-child-or(inode, 'then_branch')
+        es = get-child-or(get-child-or(get-child-or(inode, 'else_branch'), 'block'), 'stmts')
+        tn = tb.arr-len()
+        en = es.arr-len()
+        tlast, tok = last-expr-node(tb, tn)
+        elast, eok = last-expr-node(es, en)
+        tok && eok -> {
+            t1, b1, k1 = expr-ty(tlast, owner, k, ir.inc(depth))
+            t2, b2, k2 = expr-ty(elast, owner, k, ir.inc(depth))
+            t1 != '' && t1 == t2 -> {
+                ty = t1
+                base = b1
+                kk = k1
+            }
+        }
+    }
+    key == 'unary' -> {
+        u = get-child-or(node, 'unary')
+        op = get-str-or(u, 'op', '')
+        ut, ub, ubk = expr-ty(get-child-or(u, 'expr'), owner, k, ir.inc(depth))
+        op == '!' -> ty = 'bool'
+        op == '-' || op == '*' -> {
+            ut != '' -> {
+                ty = ut
+                base = ub
+                kk = ubk
+            }
+        }
+    }
+
+    ; 括号不改变类型：`(i as f64) / 4.0` 的左侧是 paren 包装节点，
+    ; 不递归进去会让整条二元运算退回整数 wrap 路径。
+    key == 'paren' || key == 'group' -> {
+        w = get-child-or(node, key)
+        pt, pb, pk = expr-ty(get-child-or(w, 'expr'), owner, k, ir.inc(depth))
+        ty = pt
+        base = pb
+        kk = pk
+    }
+    key == 'cast' -> {
+        tid = path-ident(get-child-or(get-child-or(node, 'cast'), 'ty'))
+        tid != '' -> ty = scalar-ty(tid)
+    }
+    key == 'binary' -> {
+        bn = get-child-or(node, 'binary')
+        op = get-str-or(bn, 'op', '')
+        lt, lb, lbk = expr-ty(get-child-or(bn, 'left'), owner, k, ir.inc(depth))
+        rt, rb, rbk = expr-ty(get-child-or(bn, 'right'), owner, k, ir.inc(depth))
+        is-cmp = false
+        op == '==' || op == '!=' -> is-cmp = true
+        op == '<' || op == '>' || op == '<=' || op == '>=' -> is-cmp = true
+        op == '&&' || op == '||' -> is-cmp = true
+        is-cmp -> ty = 'bool'
+        ! is-cmp && lt != '' && lt == rt -> {
+            ty = lt
+            base = lb
+            kk = lbk
+        }
+        ! is-cmp && lt != '' && rt == '' -> ty = lt
+    }
+    key == 'struct' -> {
+        s = get-child-or(node, 'struct')
+        fields = get-child-or(s, 'fields')
+        sname = struct-sname(s)
+        struct-tp-count(sname) > 0 -> {
+            joined, ok = struct-lit-joined(s, fields, owner, k)
+            ok -> {
+                ty = sname
+                ty.push-str(suffix-of(joined))
+                base = sname
+                kk = struct-find-combo(sname, joined)
+            }
+        }
+    }
+}
+
+; scan-expr: 定点递归扫描表达式中的 call（只取已知 tag 的固定子节点，避免通用深拷贝遍历）
+; 深度上限 12，覆盖 fixture 中的嵌套调用即可。
+scan-expr = (node json, owner str, k i64, depth i64) {
+    depth >= 12 -> return
+    key = node-kind(node)
+    key == 'call' -> {
+        record-call(node, owner, k)
+        record-struct(node, owner, k)
+        c = get-child-or(node, 'call')
+        args = get-child-or(c, 'args')
+        n = args.arr-len()
+        i = 0
+        (i < n) {
+            av = args.arr-get(i)
+            av: {
+                ok -> scan-expr(it, owner, k, ir.inc(depth))
+
+                -> _
+            }
+            i = ir.inc(i)
+        }
+    }
+    key == 'paren' -> {
+        w = get-child-or(node, 'paren')
+        scan-expr(get-child-or(w, 'expr'), owner, k, ir.inc(depth))
+    }
+    key == 'binary' -> {
+        b = get-child-or(node, 'binary')
+        scan-expr(get-child-or(b, 'left'), owner, k, ir.inc(depth))
+        scan-expr(get-child-or(b, 'right'), owner, k, ir.inc(depth))
+    }
+    key == 'struct' -> {
+        record-struct(node, owner, k)
+        s = get-child-or(node, 'struct')
+        fields = get-child-or(s, 'fields')
+        n = fields.arr-len()
+        i = 0
+        (i < n) {
+            fv = fields.arr-get(i)
+            fv: {
+                ok -> scan-expr(get-child-or(it, 'expr'), owner, k, ir.inc(depth))
+
+                -> _
+            }
+            i = ir.inc(i)
+        }
+    }
+    key == 'method_call' -> {
+        mc = get-child-or(node, 'method_call')
+        scan-expr(get-child-or(mc, 'receiver'), owner, k, ir.inc(depth))
+        args = get-child-or(mc, 'args')
+        n = args.arr-len()
+        i = 0
+        (i < n) {
+            av = args.arr-get(i)
+            av: {
+                ok -> scan-expr(it, owner, k, ir.inc(depth))
+
+                -> _
+            }
+            i = ir.inc(i)
+        }
+    }
+
+    ; P25：新纳入类型推断的表达式，其子表达式同样要参与扫描（否则嵌套调用漏登记）
+    key == 'field' -> scan-expr(get-child-or(get-child-or(node, 'field'), 'base'), owner, k, ir.inc(depth))
+    key == 'unary' -> scan-expr(get-child-or(get-child-or(node, 'unary'), 'expr'), owner, k, ir.inc(depth))
+    key == 'cast' -> scan-expr(get-child-or(get-child-or(node, 'cast'), 'expr'), owner, k, ir.inc(depth))
+    key == 'if' -> {
+        inode = get-child-or(node, 'if')
+        scan-expr(get-child-or(inode, 'cond'), owner, k, ir.inc(depth))
+        scan-stmts(get-child-or(inode, 'then_branch'), owner, k, ir.inc(depth))
+        es = get-child-or(get-child-or(get-child-or(inode, 'else_branch'), 'block'), 'stmts')
+        scan-stmts(es, owner, k, ir.inc(depth))
+    }
+    key == 'block' -> scan-stmts(get-child-or(get-child-or(node, 'block'), 'stmts'), owner, k, ir.inc(depth))
+    key == 'tuple' -> {
+        elems = expr-elems(node)
+        n = elems.arr-len()
+        i = 0
+        (i < n) {
+            ev = elems.arr-get(i)
+            ev: {
+                ok -> scan-expr(it, owner, k, ir.inc(depth))
+
+                -> _
+            }
+            i = ir.inc(i)
+        }
+    }
+}
+
+; scan-stmts: 扫描一段语句块（if 分支等嵌套块）
+scan-stmts = (stmts json, owner str, k i64, depth i64) {
+    depth >= 12 -> return
+    n = stmts.arr-len()
+    i = 0
+    (i < n) {
+        sv = stmts.arr-get(i)
+        sv: {
+            ok -> {
+                stmt json = it
+                scan-stmt(stmt, owner, k)
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; scan-stmt: 定点扫描单条 stmt
+scan-stmt = (stmt json, owner str, k i64) {
+    key = node-kind(stmt)
+    key == 'expr' -> {
+        e = get-child-or(stmt, 'expr')
+        ev = e.arr-get(0)
+        ev: {
+            ok -> scan-expr(it, owner, k, 0)
+
+            -> _
+        }
+    }
+    key == 'let' -> {
+        l = get-child-or(stmt, 'let')
+        ini = get-child-or(l, 'init')
+        iexpr = get-child-or(ini, 'expr')
+        scan-expr(iexpr, owner, k, 0)
+        nm = let-name(l)
+        nm != '' -> {
+            at = scalar-ty(pat-ann(l))
+            at != '' -> put-local(nm, at, owner, k)
+            at == '' -> {
+                note-local-at(nm, iexpr, owner, k)
+                note-tuple-types(nm, iexpr, owner, k)
+
+                ; P27：`let t = f(...)`（f 返回元组）登记元素类型
+                note-call-tuple(nm, iexpr, owner, k)
+            }
+        }
+        nm == '' -> {
+
+            ; P26：`let (x, y) = ...` 元组解构
+            elems = pat-tuple-elems(get-child-or(l, 'pat'))
+            note-destructured(elems, iexpr, owner, k)
+        }
+    }
+}
+
+; scan-body: 按单个实例扫描函数体
+scan-body = (f json, owner str, k i64) {
+    stmts = get-child-or(f, 'stmts')
+    sn = stmts.arr-len()
+    j = 0
+    (j < sn) {
+        sv = stmts.arr-get(j)
+        sv: {
+            ok -> {
+                stmt json = it
+                scan-stmt(stmt, owner, k)
+            }
+
+            -> _
+        }
+        j = ir.inc(j)
+    }
+}
+
+; scan-item: 按 item tag 分发扫描
+scan-item = (item json) {
+    kind = node-kind(item)
+    kind == 'fn' -> scan-fn-item(item)
+    kind == 'impl' -> scan-impl(item)
+}
+
+; scan-fn-item: 扫描单个 fn：非泛型扫一次；泛型按已登记实例逐个扫描
+scan-fn-item = (item json) {
+    f = get-child-or(item, 'fn')
+    name = normalize-name(get-str-or(f, 'ident', ''))
+    ifc = count-of(name)
+    ifc == 0 -> scan-body(f, name, 0)
+    ifc > 0 -> {
+        n = combo-count(name)
+        idx = 0
+        (idx < n) {
+            scan-body(f, name, idx)
+            idx = ir.inc(idx)
+        }
+    }
+}
+
+; scan-method: 设定方法上下文后扫描单个方法体
+; 方法体里的实参类型查不到 fn 的参数表，只能查 MONO-ASSOC-PMAP（key = 'sname.method#a<name>'），
+; 因此扫描前必须把上下文切到该方法。
+scan-method = (entry json, sname str, k i64) {
+    f = get-child-or(entry, 'fn')
+    mname = normalize-name(get-str-or(f, 'ident', ''))
+    mname == '' -> return
+    set-method-context(sname, k, mname)
+    scan-body(f, sname, k)
+}
+
+; scan-impl-at: 按单个 struct 实例扫描 impl 内所有方法体
+scan-impl-at = (items json, sname str, k i64) {
+    n = items.arr-len()
+    i = 0
+    (i < n) {
+        iv = items.arr-get(i)
+        iv: {
+            ok -> {
+                entry json = it
+                ek = entry.obj-key(0)
+                ek: {
+                    ok -> {
+                        kk = it
+                        kk == 'fn' -> scan-method(entry, sname, k)
+                    }
+
+                    err -> _
+
+                    nil -> _
+                }
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; scan-impl: 扫描 impl（P23：方法体内的泛型调用/struct 字面量按 struct 实例推断）
+; 泛型 struct 尚无实例时跳过（下一轮再扫）；非泛型 struct 扫一次（k = 0）。
+; trait impl 的方法名可能与 inherent 重名，跳过以免污染 MONO-ASSOC-PMAP。
+scan-impl = (item json) {
+    imp = get-child-or(item, 'impl')
+    sname = normalize-name(path-ident(get-child-or(imp, 'self_ty')))
+    sname == '' -> return
+    is-trait = false
+    tv = imp.get('trait')
+    tv: {
+        ok -> is-trait = true
+
+        -> _
+    }
+    is-trait -> return
+    items = get-child-or(imp, 'items')
+    n = struct-count(sname)
+    n == 0 -> {
+        struct-tp-count(sname) > 0 -> return
+        scan-impl-at(items, sname, 0)
+    }
+    n > 0 -> {
+        k = 0
+        (k < n) {
+            scan-impl-at(items, sname, k)
+            k = ir.inc(k)
+        }
+    }
+}
+
+; scan-fns: 一轮扫描所有 fn 的 body
+scan-fns = (items json) {
+    n = items.arr-len()
+    i = 0
+    (i < n) {
+        iv = items.arr-get(i)
+        iv: {
+            ok -> {
+                item json = it
+                scan-item(item)
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; analyze: 单态化主入口（build-core 在遍历 items 前调用一次）
+analyze = (items json) {
+    collect-generics(items)
+    round = 0
+    (round < 6) {
+        scan-fns(items)
+        round = ir.inc(round)
+    }
+}
+
+; ===== P22：泛型 struct / impl<T> 单态化 =====
+;
+; 表：
+;   MONO-STRUCT-TP      sname#n → 类型参数数量；sname#t<i> → 第 i 个类型参数名
+;   MONO-STRUCT-FM      sname#f<field> → 字段类型名（可能是类型参数）
+;   MONO-STRUCT-COMBOS  sname#n → 实例数；sname#c<k> → 'i64|f64'
+;   MONO-ASSOC-PC       'sname.method#m' → 参数个数
+;   MONO-ASSOC-PT       'sname.method#p<i>' → 第 i 个调用实参位对应的类型参数下标
+;   MONO-ASSOC-START    'sname.method#s' → 首个非 receiver 参数在 inputs 中的下标
+;   MONO-ASSOC-PMAP     'sname.method#a<name>' → 参数类型名
+; 名字后缀沿用 suffix-of，因此 wrapper-i64 / wrapper-i64.new / wrapper-i64.get 同族。
+
+; struct-tp-count: struct 的类型参数数量（0 = 非泛型）
+struct-tp-count = (sname str) (n i64) {
+    n = 0
+    sv = map-str(MONO-STRUCT-TP, sname - '#n')
+    sv != '' -> {
+        v = sv.to-i64()
+        v: {
+            ok -> n = it
+
+            -> _
+        }
+    }
+}
+
+; struct-tparam-at: 第 i 个类型参数名
+struct-tparam-at = (sname str, i i64) (t str) {
+    t = map-str(MONO-STRUCT-TP, key-of(sname, 't', i))
+}
+
+; struct-index-of: 类型参数名下标（返回 count 表示不是类型参数）
+struct-index-of = (sname str, ident str) (idx i64) {
+    n = struct-tp-count(sname)
+    idx = n
+    i = 0
+    (i < n) {
+        tp = struct-tparam-at(sname, i)
+        tp == ident && idx == n -> idx = i
+        i = ir.inc(i)
+    }
+}
+
+; struct-field-ty: 字段名 → 字段类型名（按名查，初始化列表顺序可能与定义顺序不同）
+struct-field-ty = (sname str, fname str) (t str) {
+    t = map-str(MONO-STRUCT-FM, sname - '#f' - fname)
+}
+
+; struct-count: 已登记的实例数
+struct-count = (sname str) (n i64) {
+    n = 0
+    sv = map-str(MONO-STRUCT-COMBOS, sname - '#n')
+    sv != '' -> {
+        v = sv.to-i64()
+        v: {
+            ok -> n = it
+
+            -> _
+        }
+    }
+}
+
+; struct-combo-join: 第 k 个实例的 'i64|f64'
+struct-combo-join = (sname str, k i64) (j str) {
+    j = map-str(MONO-STRUCT-COMBOS, key-of(sname, 'c', k))
+}
+
+; struct-combo-type: 第 k 个实例中第 i 个类型参数的具体类型
+struct-combo-type = (sname str, k i64, i i64) (t str) {
+    t = ''
+    j = struct-combo-join(sname, k)
+    j != '' -> {
+        parts = j.split('|')
+        n = parts.len()
+        i < n -> {
+            pv = parts[i]
+            pv: {
+                ok -> t = it
+
+                -> _
+            }
+        }
+    }
+}
+
+; struct-suffix-at: 第 k 个实例的名字后缀
+struct-suffix-at = (sname str, k i64) (s str) {
+    s = suffix-of(struct-combo-join(sname, k))
+}
+
+; struct-inst-name: sname + 第 k 个实例后缀
+struct-inst-name = (sname str, k i64) (name str) {
+    name = sname
+    suf = struct-suffix-at(sname, k)
+    suf != '' -> name.push-str(suf)
+}
+
+; struct-find-combo: 已存在相同组合返回其下标，否则返回实例数
+struct-find-combo = (sname str, joined str) (idx i64) {
+    n = struct-count(sname)
+    idx = n
+    i = 0
+    (i < n) {
+        struct-combo-join(sname, i) == joined && idx == n -> idx = i
+        i = ir.inc(i)
+    }
+}
+
+; struct-add-combo: 追加一个实例（去重）
+struct-add-combo = (sname str, joined str) {
+    n = struct-count(sname)
+    struct-find-combo(sname, joined) == n -> {
+        MONO-STRUCT-COMBOS.set-str(key-of(sname, 'c', n), joined)
+        MONO-STRUCT-COMBOS.set-str(sname - '#n', ir.inc(n).to-str())
+    }
+}
+
+; scalar-ty: 标量 / 已知 String 类型名 → Nolang 类型（未知返回空串）
+scalar-ty = (name str) (t str) {
+    t = ''
+    name == 'bool' -> t = 'bool'
+    name == 'u8' || name == 'u16' || name == 'u32' || name == 'u64' || name == 'usize' -> t = 'i64'
+    name == 'i8' || name == 'i16' || name == 'i32' || name == 'i64' || name == 'isize' -> t = 'i64'
+    name == 'f32' || name == 'f64' -> t = 'f64'
+    name == 'str' || name == 'String' -> t = 'str'
+}
+
+; resolve-type-ident: 类型 ident → 具体类型。owner 的类型参数优先，其次标量。
+; kind 为 'fn' 或 'struct'，决定查哪套类型参数表。
+resolve-type-ident = (ident str, owner str, k i64, kind str) (ty str) {
+    ty = ''
+    kind == 'fn' -> {
+        n = count-of(owner)
+        j = index-of(owner, ident)
+        j != n -> ty = combo-type(owner, k, j)
+    }
+    kind == 'struct' -> {
+        n = struct-tp-count(owner)
+        j = struct-index-of(owner, ident)
+        j != n -> ty = struct-combo-type(owner, k, j)
+    }
+    ty == '' -> ty = scalar-ty(ident)
+}
+
+; struct-name-of: call.func 是 `Wrapper::new` 形态时返回泛型 struct 名，否则空串
+struct-name-of = (node json) (sname str) {
+    sname = ''
+    node-kind(node) == 'path' -> {
+        segs = get-child-or(get-child-or(node, 'path'), 'segments')
+        sn = segs.arr-len()
+        sn > 1 -> {
+            sv = segs.arr-get(0)
+            sv: {
+                ok -> {
+                    seg json = it
+                    cand = normalize-name(get-str-or(seg, 'ident', ''))
+                    struct-tp-count(cand) > 0 -> sname = cand
+                }
+
+                -> _
+            }
+        }
+    }
+}
+
+; struct-sname: struct 字面量节点的类型名（其 path 是裸对象，不是 tagged `{path:...}`）
+struct-sname = (snode json) (sname str) {
+    sname = ''
+    segs = get-child-or(get-child-or(snode, 'path'), 'segments')
+    sv = segs.arr-get(0)
+    sv: {
+        ok -> {
+            seg json = it
+            sname = normalize-name(get-str-or(seg, 'ident', ''))
+        }
+
+        err -> sname = ''
+
+        nil -> sname = ''
+    }
+}
+
+; struct-args-joined: 类型节点 `Wrapper<A, B>` 的实参 → 'i64|f64'（全部可解析才算成功）
+struct-args-joined = (node json, owner str, k i64, kind str) (joined str, ok bool) {
+    joined = ''
+    ok = false
+    segs = get-child-or(get-child-or(node, 'path'), 'segments')
+    seg-json = json.new()
+    sv = segs.arr-get(0)
+    sv: {
+        ok -> seg-json = it
+
+        -> _
+    }
+    bracketed = get-child-or(get-child-or(seg-json, 'arguments'), 'angle_bracketed')
+    args = get-child-or(bracketed, 'args')
+    cnt = args.arr-len()
+    cnt > 0 -> {
+        all = true
+        i = 0
+        (i < cnt) {
+            av = args.arr-get(i)
+            av: {
+                ok -> {
+                    a json = it
+                    ty-node = get-child-or(a, 'type')
+                    tid = path-ident(ty-node)
+                    rty = resolve-type-ident(tid, owner, k, kind)
+                    rty != '' -> {
+                        i > 0 -> joined.push-str('|')
+                        joined.push-str(rty)
+                    }
+                    rty == '' -> all = false
+                }
+
+                -> all = false
+            }
+            i = ir.inc(i)
+        }
+        all -> ok = true
+    }
+}
+
+; struct-inst-name-of: 类型节点 `Wrapper<T>` → 具体实例名 wrapper-i64
+struct-inst-name-of = (node json, owner str, k i64, kind str) (name str) {
+    name = normalize-name(path-ident(node))
+    struct-tp-count(name) > 0 -> {
+        joined, ok = struct-args-joined(node, owner, k, kind)
+        ok -> name.push-str(suffix-of(joined))
+    }
+}
+
+; collect-struct: 登记 struct 的类型参数与字段类型
+collect-struct = (item json) {
+    s = get-child-or(item, 'struct')
+    sname = normalize-name(get-str-or(s, 'ident', ''))
+    sname == '' -> return
+    tpn = 0
+    g = s.get('generics')
+    g: {
+        ok -> {
+            gen json = it
+            params = get-child-or(gen, 'params')
+            pn = params.arr-len()
+            i = 0
+            (i < pn) {
+                pv = params.arr-get(i)
+                pv: {
+                    ok -> {
+                        p json = it
+                        tv = p.get('type')
+                        tv: {
+                            ok -> {
+                                tj json = it
+                                ident = get-str-or(tj, 'ident', '')
+                                ident != '' -> {
+                                    MONO-STRUCT-TP.set-str(key-of(sname, 't', tpn), ident)
+                                    tpn = ir.inc(tpn)
+                                }
+                            }
+
+                            -> _
+                        }
+                    }
+
+                    -> _
+                }
+                i = ir.inc(i)
+            }
+        }
+
+        -> _
+    }
+    tpn > 0 -> MONO-STRUCT-TP.set-str(sname - '#n', tpn.to-str())
+    named = get-child-or(get-child-or(s, 'fields'), 'named')
+    cnt = named.arr-len()
+    i = 0
+    (i < cnt) {
+        fv = named.arr-get(i)
+        fv: {
+            ok -> {
+                fj json = it
+                fname = normalize-name(get-str-or(fj, 'ident', ''))
+                tid = path-ident(get-child-or(fj, 'ty'))
+                fname != '' && tid != '' -> MONO-STRUCT-FM.set-str(sname - '#f' - fname, tid)
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; collect-assoc: 登记 impl 内单个方法的参数表（key = 'sname.method'）
+collect-assoc = (entry json, sname str) {
+    f = get-child-or(entry, 'fn')
+    mname = normalize-name(get-str-or(f, 'ident', ''))
+    mname == '' -> return
+    key = sname - '.' - mname
+    inputs = get-child-or(f, 'inputs')
+    icnt = inputs.arr-len()
+    MONO-ASSOC-PC.set-i64(key - '#m', icnt)
+    has-recv = false
+    icnt > 0 -> {
+        fv = inputs.arr-get(0)
+        fv: {
+            ok -> {
+                first json = it
+                has-recv = get-child-or(first, 'receiver').obj-len() > 0
+            }
+
+            -> _
+        }
+    }
+    start = 0
+    has-recv -> start = 1
+    MONO-ASSOC-START.set-i64(key - '#s', start)
+    ai = 0
+    pi = start
+    (pi < icnt) {
+        pv = inputs.arr-get(pi)
+        pv: {
+            ok -> {
+                p json = it
+                typed = get-child-or(p, 'typed')
+                idn = get-child-or(get-child-or(typed, 'pat'), 'ident')
+                pname = get-str-or(idn, 'ident', '')
+                ty = get-child-or(typed, 'ty')
+                tid = path-ident(ty)
+                tid == '' -> tid = get-str-or(ty, 'path', '')
+                pname != '' && tid != '' -> {
+                    MONO-ASSOC-PMAP.set-str(key - '#a' - pname, tid)
+                    n = struct-tp-count(sname)
+                    tp = struct-index-of(sname, tid)
+                    tp != n -> MONO-ASSOC-PT.set-str(key-of(key, 'p', ai), tp.to-str())
+                }
+            }
+
+            -> _
+        }
+        ai = ir.inc(ai)
+        pi = ir.inc(pi)
+    }
+    MONO-ASSOC-RET.set-str(key - '#r', ret-ident(f))
+}
+
+; collect-impl: 泛型 struct 的 impl → 登记每个方法的参数表
+collect-impl = (item json) {
+    imp = get-child-or(item, 'impl')
+    sname = normalize-name(path-ident(get-child-or(imp, 'self_ty')))
+    sname == '' -> return
+    items = get-child-or(imp, 'items')
+    cnt = items.arr-len()
+    i = 0
+    (i < cnt) {
+        iv = items.arr-get(i)
+        iv: {
+            ok -> {
+                entry json = it
+                ek = entry.obj-key(0)
+                ek: {
+                    ok -> {
+                        kk = it
+                        kk == 'fn' -> collect-assoc(entry, sname)
+                    }
+
+                    -> _
+                }
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; assoc-joined: 关联函数 / 方法调用的实参类型 → 单态组合
+assoc-joined = (sname str, mname str, args json, owner str, k i64) (joined str, ok bool) {
+    joined = ''
+    ok = false
+    key = sname - '.' - mname
+    n = struct-tp-count(sname)
+    m = 0
+    g = MONO-ASSOC-PC.get-i64(key - '#m')
+    g: {
+        ok -> m = it
+
+        -> _
+    }
+    n > 0 && m > 0 -> {
+        start = 0
+        sv = MONO-ASSOC-START.get-i64(key - '#s')
+        sv: {
+            ok -> start = it
+
+            -> _
+        }
+        slots = json.new()
+        all = true
+        ai = 0
+        pi = start
+        (pi < m) {
+            pt = map-str(MONO-ASSOC-PT, key-of(key, 'p', ai))
+            pt != '' -> {
+                av = args.arr-get(ai)
+                av: {
+                    ok -> {
+                        arg json = it
+                        ty = arg-ty(arg, owner, k)
+                        ty != '' -> slots.set-str('s' - pt, ty)
+                        ty == '' -> all = false
+                    }
+
+                    -> all = false
+                }
+            }
+            ai = ir.inc(ai)
+            pi = ir.inc(pi)
+        }
+        all -> {
+            j = 0
+            has = true
+            (j < n) {
+                ty = map-str(slots, 's' - j.to-str())
+                ty == '' -> has = false
+                ty != '' -> {
+                    joined.push-str('|')
+                    joined.push-str(ty)
+                }
+                j = ir.inc(j)
+            }
+            has -> {
+                joined = joined.slice(1, joined.len())
+                ok = true
+            }
+        }
+    }
+}
+
+; struct-lit-joined: `Wrapper { value: x, tag: 1 }` 的字段值类型 → 单态组合
+struct-lit-joined = (snode json, fields json, owner str, k i64) (joined str, ok bool) {
+    joined = ''
+    ok = false
+    sname = struct-sname(snode)
+    sname == '' -> return
+    n = struct-tp-count(sname)
+    n > 0 -> {
+        slots = json.new()
+        all = true
+        cnt = fields.arr-len()
+        i = 0
+        (i < cnt) {
+            fv = fields.arr-get(i)
+            fv: {
+                ok -> {
+                    field json = it
+                    fname = normalize-name(get-str-or(field, 'ident', ''))
+                    tid = struct-field-ty(sname, fname)
+                    j = struct-index-of(sname, tid)
+                    j != n -> {
+                        ex = get-child-or(field, 'expr')
+                        ty = arg-ty(ex, owner, k)
+                        ty != '' -> slots.set-str('s' - j.to-str(), ty)
+                        ty == '' -> all = false
+                    }
+                }
+
+                -> all = false
+            }
+            i = ir.inc(i)
+        }
+        all -> {
+            j = 0
+            has = true
+            (j < n) {
+                ty = map-str(slots, 's' - j.to-str())
+                ty == '' -> has = false
+                ty != '' -> {
+                    joined.push-str('|')
+                    joined.push-str(ty)
+                }
+                j = ir.inc(j)
+            }
+            has -> {
+                joined = joined.slice(1, joined.len())
+                ok = true
+            }
+        }
+    }
+}
+
+; record-struct: 若节点是泛型 struct 的关联调用或字面量，登记其实例
+record-struct = (node json, owner str, k i64) {
+    kind = node-kind(node)
+    kind == 'call' -> {
+        c = get-child-or(node, 'call')
+        func = get-child-or(c, 'func')
+        sname = struct-name-of(func)
+        sname != '' -> {
+            segs = get-child-or(get-child-or(func, 'path'), 'segments')
+            sv = segs.arr-get(1)
+            sv: {
+                ok -> {
+                    seg json = it
+                    mname = normalize-name(get-str-or(seg, 'ident', ''))
+                    mname != '' -> {
+                        joined, ok = assoc-joined(sname, mname, get-child-or(c, 'args'), owner, k)
+                        ok -> struct-add-combo(sname, joined)
+                    }
+                }
+
+                -> _
+            }
+        }
+    }
+    kind == 'struct' -> {
+        s = get-child-or(node, 'struct')
+        fields = get-child-or(s, 'fields')
+        joined, ok = struct-lit-joined(s, fields, owner, k)
+        ok -> {
+            sname = struct-sname(s)
+            struct-add-combo(sname, joined)
+        }
+    }
+}
+
+; struct-call-name: 发射期算 `Wrapper::new(args)` → wrapper-i64（推断失败保留裸名）
+struct-call-name = (sname str, mname str, args json) (name str) {
+    name = sname
+    struct-tp-count(sname) > 0 -> {
+        joined, ok = assoc-joined(sname, mname, args, cur-owner(), cur-k())
+        ok -> name.push-str(suffix-of(joined))
+    }
+}
+
+; struct-lit-name: 发射期算 `Wrapper { .. }` → wrapper-i64
+struct-lit-name = (snode json, fields json) (name str) {
+    name = struct-sname(snode)
+    struct-tp-count(name) > 0 -> {
+        joined, ok = struct-lit-joined(snode, fields, cur-owner(), cur-k())
+        ok -> name.push-str(suffix-of(joined))
+    }
+}
+
+; retype-struct: impl 方法内把 Self / 类型参数 / 泛型 struct 名替换为具体类型
+retype-struct = (node json, sname str, k i64, base str) (t str) {
+    t = base
+    n = struct-tp-count(sname)
+    n == 0 -> return
+    ident = path-ident(node)
+    ident == '' -> return
+    ident == 'Self' -> t = struct-inst-name(sname, k)
+    ident != 'Self' -> {
+        j = struct-index-of(sname, ident)
+        j != n -> {
+            ty = struct-combo-type(sname, k, j)
+            ty != '' -> t = ty
+        }
+        j == n -> {
+            normalize-name(ident) == sname -> t = struct-inst-name-of(node, sname, k, 'struct')
+        }
+    }
+}
+
+; call-suffix: 发射期算调用点的单态后缀（用当前函数上下文）
+call-suffix = (callee str, args json) (s str) {
+    s = ''
+    count-of(callee) > 0 -> {
+        joined, ok = callee-joined(callee, args, cur-owner(), cur-k())
+        ok -> s = suffix-of(joined)
+        ! ok -> {
+            combo-count(callee) > 0 -> s = combo-suffix(callee, 0)
+        }
+    }
+}

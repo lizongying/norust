@@ -1,0 +1,64 @@
+; rust2no P28 output
+flat-sum = (n i64) (r i64) {
+    s = 0
+    (n) > (0) -> {
+        x <- [0..n): {
+            v <- [x..x + 2): {
+
+                #{overflow=wrap}
+                r2no-t0 = s + v
+                r2no-v0 = r2no-t0: {
+                    ok -> it
+
+                    -> 0
+                }
+                s = r2no-v0
+            }
+        }
+    }
+    r = s
+}
+
+zip-sum = (n i64) (r i64) {
+    s = 0
+    (n - 0) > 0 -> {
+        r2no-i0 <- [0..n - 0): {
+
+            #{overflow=wrap}
+            r2no-tz0a = 0 + r2no-i0
+            r2no-vz0a = r2no-tz0a: {
+                ok -> it
+
+                -> 0
+            }
+            a = r2no-vz0a
+
+            #{overflow=wrap}
+            r2no-tz0b = n + r2no-i0
+            r2no-vz0b = r2no-tz0b: {
+                ok -> it
+
+                -> 0
+            }
+            b = r2no-vz0b
+
+            #{overflow=wrap}
+            r2no-t0 = a + b
+            r2no-v0 = r2no-t0: {
+                ok -> it
+
+                -> 0
+            }
+
+            #{overflow=wrap}
+            r2no-t0 = s + r2no-v0
+            r2no-v0 = r2no-t0: {
+                ok -> it
+
+                -> 0
+            }
+            s = r2no-v0
+        }
+    }
+    r = s
+}

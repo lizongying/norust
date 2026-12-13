@@ -1,0 +1,18 @@
+; Package manifest — https://github.com/lizongying/nolang
+{
+  name: 'norust'
+  description: ''
+  keywords: []
+  author: ''
+  email: ''
+  organization: ''
+  repository: ''
+  homepage: ''
+  license: ''
+  dependencies: []
+  compiler: {
+    version: 'v0.4.60'
+  }
+  category: ''
+  ignore: []
+}

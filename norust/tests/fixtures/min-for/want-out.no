@@ -1,0 +1,36 @@
+; rust2no P28 output
+sum-range = (n i64) (r i64) {
+    s = 0
+    (n) > (0) -> {
+        i <- [0..n): {
+
+            #{overflow=wrap}
+            r2no-t0 = s + i
+            r2no-v0 = r2no-t0: {
+                ok -> it
+
+                -> 0
+            }
+            s = r2no-v0
+        }
+    }
+    r = s
+}
+
+range-from = (a i64, b i64) (r i64) {
+    s = 0
+    (b) > (a) -> {
+        i <- [a..b): {
+
+            #{overflow=wrap}
+            r2no-t0 = s + i
+            r2no-v0 = r2no-t0: {
+                ok -> it
+
+                -> 0
+            }
+            s = r2no-v0
+        }
+    }
+    r = s
+}

@@ -1,0 +1,19 @@
+; registry.no — crate 名 → 本地 fixture RAST 路径
+;
+; 用户只需输入 crate 名（如 names），不必手写 fixture 路径。
+; 当前只登记 names；未来接 Cargo/crates.io 时只需扩展本模块，不改 CLI。
+
+known = (name str) (yes bool) {
+    yes = name == 'names'
+}
+
+rast-path = (name str) (path str) {
+    path = ''
+    name == 'names' -> path = 'norust/tests/fixtures/names-lib/rast.json'
+}
+
+; fixture: crate 名 → fixture 目录名（供 P5 端到端 check 使用）
+fixture = (name str) (dir str) {
+    dir = ''
+    name == 'names' -> dir = 'names-lib'
+}

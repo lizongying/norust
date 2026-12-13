@@ -1,0 +1,33 @@
+{
+  schema: 'r2no-manifest/1'
+  input: {
+    file: 'input.rs'
+    syn-serde: '0.3.2'
+  }
+  placeholders: [
+    {
+      id: 'ITEM-0001'
+      kind: 'item'
+      reason: 'trait'
+      rast-path: 'items[7].impl'
+      span: 'unavailable'
+      source-snippet: 'item impl'
+      expected-type: 'unit'
+      output-loc: 'out/names.no:46'
+      status: 'open'
+      hint: 'manual mapping required for impl'
+    },
+    {
+      id: 'ITEM-0002'
+      kind: 'item'
+      reason: 'trait'
+      rast-path: 'items[8].impl'
+      span: 'unavailable'
+      source-snippet: 'item impl'
+      expected-type: 'unit'
+      output-loc: 'out/names.no:57'
+      status: 'open'
+      hint: 'manual mapping required for impl'
+    },
+  ]
+}

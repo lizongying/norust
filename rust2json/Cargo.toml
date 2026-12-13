@@ -1,0 +1,13 @@
+[package]
+name = "rust2json-helper"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# One-way exporter: Rust source -> syn 2.x AST as JSON (via syn-serde).
+# The transpiler itself is written in Nolang; this helper only produces RAST.
+
+[dependencies]
+syn = { version = "2", features = ["full", "extra-traits"] }
+syn-serde = { version = "0.3.2", features = ["json"] }
+serde_json = "1"

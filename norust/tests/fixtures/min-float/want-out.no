@@ -1,0 +1,77 @@
+; rust2no P28 output
+ratio = (a f64, b f64) (r f64) {
+
+    #{overflow=inf}
+    r2no-v0 = a / b
+    r = r2no-v0
+}
+
+scale = (x f64) (r f64) {
+
+    #{overflow=inf}
+    r2no-v0 = x * 2.5
+    r = r2no-v0
+}
+
+shift = (x f64) (r f64) {
+
+    #{overflow=inf}
+    r2no-v0 = x - 1.25
+    r = r2no-v0
+}
+
+affine = (x f64) (r f64) {
+
+    #{overflow=inf}
+    r2no-v0 = x * 3.0
+
+    #{overflow=inf}
+    r2no-v1 = r2no-v0 + 1.5
+    r = r2no-v1
+}
+
+per = (n i64) (r f64) {
+    k = n.to-f64()
+
+    #{overflow=inf}
+    r2no-v0 = 1.0 / k
+    r = r2no-v0
+}
+
+harmonic = (n i64) (r f64) {
+    s = 0.0
+    i = 1
+    (i <= n) {
+
+        #{overflow=inf}
+        r2no-v0 = 1.0 / i.to-f64()
+
+        #{overflow=inf}
+        s = s + r2no-v0
+
+        #{overflow=wrap}
+        r2no-t2 = i + 1
+        r2no-v2 = r2no-t2: {
+            ok -> it
+
+            -> 0
+        }
+        i = r2no-v2
+    }
+    r = s
+}
+
+ramp = (n i64) (r f64) {
+    s = 0.0
+    (n) > (0) -> {
+        i <- [0..n): {
+
+            #{overflow=inf}
+            r2no-v0 = i.to-f64() / 4.0
+
+            #{overflow=inf}
+            s = s + r2no-v0
+        }
+    }
+    r = s
+}

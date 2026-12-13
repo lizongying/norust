@@ -1,0 +1,20 @@
+; rust2no P28 output
+identity = (n i64) (r i64) {
+    r = n
+}
+
+add-one = (n i64) (r i64) {
+
+    #{overflow=wrap}
+    r2no-t0 = n + 1
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v0
+}
+
+compose = (n i64) (r i64) {
+    r = identity(add-one(n))
+}

@@ -1,0 +1,134 @@
+; rust2no P28 output
+pair = (a i64, b i64) (r0 i64, r1 i64) {
+    r0 = a
+    r1 = b
+}
+
+pair-sum = (a i64, b i64) (r i64) {
+    x, y = pair(a, b)
+
+    #{overflow=wrap}
+    r2no-t0 = x + y
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v0
+}
+
+swapped-sum = (a i64, b i64) (r i64) {
+    x, y = pair(b, a)
+
+    #{overflow=wrap}
+    r2no-t0 = x + y
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v0
+}
+
+hold-sum = (a i64, b i64) (r i64) {
+    t-0, t-1 = pair(a, b)
+
+    #{overflow=wrap}
+    r2no-t0 = t-0 + t-1
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v0
+}
+
+early = (a i64) (r0 i64, r1 i64) {
+    r2no-v0 = a > 3
+    r2no-c0 = r2no-v0
+    r2no-c0 -> {
+        r0 = 1
+        r1 = 2
+        return
+    }
+    r0 = a
+
+    #{overflow=wrap}
+    r2no-t2 = a + 1
+    r2no-v2 = r2no-t2: {
+        ok -> it
+
+        -> 0
+    }
+    r1 = r2no-v2
+}
+
+early-sum = (a i64) (r i64) {
+    x, y = early(a)
+
+    #{overflow=wrap}
+    r2no-t0 = x + y
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v0
+}
+
+fracs = (x f64) (r0 f64, r1 f64) {
+
+    #{overflow=inf}
+    r2no-v0 = x * 0.5
+    half = r2no-v0
+    r0 = half
+
+    #{overflow=inf}
+    r2no-v1 = x + half
+    r1 = r2no-v1
+}
+
+frac-sum = (x f64) (r f64) {
+    r2no-b0, r2no-b1 = fracs(x)
+    p f64 = r2no-b0
+    q f64 = r2no-b1
+
+    #{overflow=inf}
+    r2no-v0 = p + q
+    r = r2no-v0
+}
+
+frac-gap = (x f64) (r f64) {
+    r2no-b0, r2no-b1 = fracs(x)
+    t-0 f64 = r2no-b0
+    t-1 f64 = r2no-b1
+
+    #{overflow=inf}
+    r2no-v0 = t-1 - t-0
+    r = r2no-v0
+}
+
+echo = (a i64, b i64) (r0 i64, r1 i64) {
+    r0, r1 = pair(a, b)
+}
+
+echo-sum = (a i64, b i64) (r i64) {
+    x, y = echo(a, b)
+
+    #{overflow=wrap}
+    r2no-t0 = x * 2
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+
+    #{overflow=wrap}
+    r2no-t1 = r2no-v0 + y
+    r2no-v1 = r2no-t1: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v1
+}

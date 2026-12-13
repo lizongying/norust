@@ -1,0 +1,69 @@
+; rust2no P28 output
+wrapper-i64 {
+    value i64
+    tag i64
+}
+
+wrapper-f64 {
+    value f64
+    tag i64
+}
+
+; r2no: inherent impl wrapper -> methods (ownership/lifetime degraded)
+wrapper-i64.new = (value i64, tag i64) (r wrapper-i64) {
+    r2no-s0 = wrapper-i64{
+        value: value
+        tag: tag
+    }
+    r = r2no-s0
+}
+
+wrapper-i64.get = () (r i64) {
+    r = .value
+}
+
+wrapper-i64.tag-of = () (r i64) {
+    r = .tag
+}
+
+wrapper-f64.new = (value f64, tag i64) (r wrapper-f64) {
+    r2no-s0 = wrapper-f64{
+        value: value
+        tag: tag
+    }
+    r = r2no-s0
+}
+
+wrapper-f64.get = () (r f64) {
+    r = .value
+}
+
+wrapper-f64.tag-of = () (r i64) {
+    r = .tag
+}
+
+wrap-int = (n i64) (r i64) {
+    w = wrapper-i64.new(n, 1)
+
+    #{overflow=wrap}
+    r2no-t0 = w.get() + w.tag-of()
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v0
+}
+
+wrap-float = (x f64) (r f64) {
+    w = wrapper-f64.new(x, 2)
+    r = w.get()
+}
+
+literal-int = (n i64) (r i64) {
+    w = wrapper-i64{
+        value: n
+        tag: 3
+    }
+    r = w.get()
+}

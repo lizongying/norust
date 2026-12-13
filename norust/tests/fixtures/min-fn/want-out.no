@@ -1,0 +1,6 @@
+; rust2no P28 output
+rand-num = (rng str) (r i64) {
+
+    ; r2no: reference/ownership types degrade to str
+    r = 0
+}

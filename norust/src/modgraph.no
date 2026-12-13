@@ -1,0 +1,228 @@
+; modgraph.no — P14 递归多级外部文件 mod 图合并
+;
+; 读 root RAST，发现外部 `mod foo;`（带 semi、无 content），按同目录
+; `foo.rast.json` 加载子 RAST，把子 items 注入该 mod 的 content；
+; P14 递归：注入前对子 items 再走一遍合并，直到叶子（无外部 mod 或找不到子 RAST）。
+; 写出合并后的 RAST 到 out-path，供 emit / canon / audit 复用同一份契约。
+;
+; 复用 P14 emit-mod 的多级前缀发射（outer::inner::double → outer-inner-double）。
+; 未找到子 RAST 的外部 mod 原样保留（emit 阶段会生成显式说明，不静默丢弃）。
+
+# std/fs
+# std/json
+# std/path
+# norust/src/ir
+
+MAX-DEPTH = 16
+
+; read-rast: 读 RAST.json → json（失败返回 nil）
+read-rast = (path str) (r ?json) {
+    r = nil
+    bytes = fs.read-file(path)
+    bytes.len() == 0 -> return
+    s = bytes.to-str()
+    s: {
+        ok -> {
+            parsed = json.parse(it)
+            parsed: {
+                ok -> r = it
+
+                -> _
+            }
+        }
+
+        -> _
+    }
+}
+
+; child-rast-path: 由当前 RAST 路径与模块 ident 拼 <dir>/<ident>.rast.json
+child-rast-path = (root-path str, ident str) (child str) {
+    p path
+    p.p = root-path
+    dir = p.dir()
+    q path
+    q.p = dir
+    name = ''
+    name.push-str(ident)
+    name.push-str('.rast.json')
+    child = q.join(name)
+}
+
+; add-mod: 安全整数加法（递归合并计数）
+add-mod = (a i64, b i64) (c i64) {
+
+    #{overflow=wrap}
+    t = a + b
+    c = t: {
+        ok -> it
+
+        -> a
+    }
+}
+
+; merge-one-item: 若 item 是带 semi 的外部 mod 且子 RAST 存在，
+; 递归合并子 items 后返回带 content 的合成 item、成功标志与该子树合并数。
+; depth >= MAX-DEPTH 时不再深入（防循环 mod 无限递归）。
+merge-one-item = (item json, root-path str, depth i64) (out json, ok bool, mods i64) {
+    out = item
+    ok = false
+    mods = 0
+    kv = item.obj-key(0)
+    kv: {
+        ok -> {
+            kind = it
+            kind == 'mod' -> {
+                m = json.get-key(item, 'mod')
+                m: {
+                    ok -> {
+                        mj json = it
+                        semi = mj.get-bool('semi')
+                        content = mj.get('content')
+                        ident-v = mj.get-str('ident')
+                        ident str = ''
+                        ident-v: {
+                            ok -> ident = it
+
+                            -> _
+                        }
+                        is-extern = false
+                        semi: {
+                            ok -> is-extern = it
+
+                            -> _
+                        }
+                        has-content = false
+                        content: {
+                            ok -> has-content = true
+
+                            -> _
+                        }
+
+                        ; 外部 mod：有 semi 且无 content，且未到递归深度上限
+                        is-extern && ident != '' && ! has-content && depth < MAX-DEPTH -> {
+                            cp = child-rast-path(root-path, ident)
+                            child-root = read-rast(cp)
+                            child-root: {
+                                ok -> {
+                                    cr json = it
+                                    child-items = cr.get('items')
+                                    child-items: {
+                                        ok -> {
+                                            ci json = it
+
+                                            ; P14 递归：先合并子 items 内部的外部 mod
+                                            merged-children, child-mods = merge-items(ci, cp, ir.inc(depth))
+
+                                            ; 合成 {"mod":{"ident":ident,"content":[...]}}
+                                            mi = json.new()
+                                            mi.set-str('ident', ident)
+                                            vis-v = mj.get-str('vis')
+                                            vis-v: {
+                                                ok -> mi.set-str('vis', it)
+
+                                                -> _
+                                            }
+                                            mi.set-key('content', merged-children)
+                                            ni = json.new()
+                                            ni.set-key('mod', mi)
+                                            out = ni
+                                            ok = true
+                                            mods = add-mod(child-mods, 1)
+                                        }
+
+                                        -> _
+                                    }
+                                }
+
+                                -> _
+                            }
+                        }
+                    }
+
+                    -> _
+                }
+            }
+        }
+
+        -> _
+    }
+}
+
+; merge-items: 遍历 items 数组，逐项递归合并外部 mod
+; 返回合成后的 items 与该层（含子树）成功合并的 mod 数。
+merge-items = (items json, root-path str, depth i64) (out json, modules i64) {
+    out = json.new()
+    modules = 0
+    cnt = items.arr-len()
+    i = 0
+    (i < cnt) {
+        iv = items.arr-get(i)
+        iv: {
+            ok -> {
+                item json = it
+                merged, one-ok, one-mods = merge-one-item(item, root-path, depth)
+                one-ok -> {
+                    out.arr-push(merged)
+                    modules = add-mod(modules, one-mods)
+                }
+                ! one-ok -> out.arr-push(item)
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; merge: 递归合并 root RAST 的外部 mod 图，写出 out-path
+; 返回单输出 json：ok(bool) / modules(i64) / source(str) / nodes(i64)
+merge = (root-path str, out-path str) (res json) {
+    res = json.new()
+    res.set-bool('ok', false)
+    res.set-i64('modules', 0)
+    res.set-i64('nodes', -1)
+
+    root-v = read-rast(root-path)
+    root-v: {
+        ok -> {
+            root json = it
+            source str = 'input.rs'
+            sv = root.get-str('_source')
+            sv: {
+                ok -> source = it
+
+                -> _
+            }
+            items-v = root.get('items')
+            items-v: {
+                ok -> {
+                    items json = it
+                    new-items, modules = merge-items(items, root-path, 0)
+                    new-root = json.new()
+                    new-root.set-str('_syn-serde', '0.3.2')
+                    new-root.set-str('_source', source)
+                    new-root.set-key('items', new-items)
+                    text = new-root.stringify()
+                    w = fs.write-str(out-path, text)
+                    w: {
+                        ok -> {
+                            wok bool = it
+                            wok -> {
+                                res.set-bool('ok', true)
+                                res.set-i64('modules', modules)
+                                res.set-i64('nodes', items.arr-len())
+                                res.set-str('source', source)
+                            }
+                        }
+
+                        -> _
+                    }
+                }
+
+                -> _
+            }
+        }
+
+        -> _
+    }
+}

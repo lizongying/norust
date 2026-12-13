@@ -1,0 +1,72 @@
+; lower.no — canonical arena IR → NAST（P1 保守映射）
+;
+; 本阶段只做 kind 映射与字段保留，不生成 .no 文本；emit 留给 P2。
+; 节点数与 parent/depth 必须与 canon arena 一一对应。
+
+# std/json
+# norust/src/ir
+
+; lower-one: 映射单个 canonical 节点
+lower-one = (node json) (n json) {
+    kind = 'unknown'
+    kv = node.get-str('kind')
+    kind = kv: {
+        ok -> it
+
+        -> 'unknown'
+    }
+
+    text = ''
+    tv = node.get-str('text')
+    text = tv: {
+        ok -> it
+
+        -> ''
+    }
+
+    parent = ir.root-parent()
+    pv = node.get-i64('parent')
+    parent = pv: {
+        ok -> it
+
+        -> ir.root-parent()
+    }
+
+    depth = 0
+    dv = node.get-i64('depth')
+    depth = dv: {
+        ok -> it
+
+        -> 0
+    }
+
+    n = json.new()
+    n.set-str('kind', ir.nolang-kind(kind))
+    n.set-str('text', text)
+    n.set-i64('parent', parent)
+    n.set-i64('depth', depth)
+}
+
+; build: 逐节点降低，id 顺序保持不变
+build = (arena json) (out json) {
+    out = json.new()
+    cnt = arena.arr-len()
+    i = 0
+    (i < cnt) {
+        item = arena.arr-get(i)
+        item: {
+            ok -> {
+                ln = lower-one(it)
+                out.arr-push(ln)
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; node-count: NAST 节点数
+node-count = (nast json) (n i64) {
+    n = nast.arr-len()
+}

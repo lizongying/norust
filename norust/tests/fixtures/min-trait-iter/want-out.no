@@ -1,0 +1,63 @@
+; rust2no P28 output
+; r2no: trait Double -> interface stub (signatures degraded)
+r2no-trait-double-0 = () {
+}
+
+boxed {
+    n i64
+}
+
+; r2no: trait impl double for boxed -> methods (trait dispatch dropped)
+boxed.double = () (r i64) {
+
+    #{overflow=wrap}
+    r2no-t0 = .n * 2
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v0
+}
+
+apply-closure = (x i64) (r i64) {
+
+    ; r2no: closure f -> inlined at call sites
+    v = 3
+
+    #{overflow=wrap}
+    r2no-t0 = v + x
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+    r = r2no-v0
+}
+
+iter-sum = (n i64) (r i64) {
+    s = 0
+    (n) > (0) -> {
+        x <- [0..n): {
+
+            #{overflow=wrap}
+            r2no-t0 = x + 1
+            r2no-v0 = r2no-t0: {
+                ok -> it
+
+                -> 0
+            }
+            v = r2no-v0
+
+            #{overflow=wrap}
+            r2no-t1 = s + v
+            r2no-v1 = r2no-t1: {
+                ok -> it
+
+                -> 0
+            }
+            s = r2no-v1
+        }
+    }
+    r = s
+}

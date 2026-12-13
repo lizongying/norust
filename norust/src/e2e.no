@@ -1,0 +1,577 @@
+; e2e.no — P5 端到端门禁（多 fixture -> analyze/emit/audit -> vet/build）
+;
+; 只写项目内 tmp/r2no-e2e，不触碰 out 生成目标。
+; 跨模块入口全部单输出 json；同模块辅助函数按需要多输出。
+; 运行时差分（P6 起）：参数化 diff-runtime 比较 Rust 与生成 Nolang 的 stdout，
+; 需 rustc，不进入默认测试套件（见方案 §15.9 起）。
+
+# std/fs
+# std/json
+# std/noml
+# norust/src/rast
+# norust/src/canon
+# norust/src/emit
+# norust/src/audit
+# norust/src/modgraph
+
+E2E-DIR = 'tmp/r2no-e2e'
+E2E-NO-BIN-DEFAULT = '/Users/lizongying/IdeaProjects/no/bin/no'
+
+; json-str: 安全读字符串字段
+json-str = (j json, key str) (s str) {
+    s = ''
+    got = j.get-str(key)
+    got: {
+        ok -> s = it
+
+        -> _
+    }
+}
+
+; json-num: 安全读整数字段
+json-num = (j json, key str) (n i64) {
+    n = -1
+    got = j.get-i64(key)
+    got: {
+        ok -> n = it
+
+        -> _
+    }
+}
+
+; no-bin: 与 CLI 一致，允许 NO_BIN 覆盖编译器
+no-bin = () (p str) {
+    p = E2E-NO-BIN-DEFAULT
+    v = os.get-env('NO_BIN')
+    v: {
+        ok -> p = it
+
+        -> _
+    }
+}
+
+; fixture-rast: fixture 名 → RAST.json 路径
+fixture-rast = (fixture str) (path str) {
+    path = 'norust/tests/fixtures/' - fixture - '/rast.json'
+}
+
+; logical-source: 生成 manifest 时使用的稳定逻辑路径（与 golden 一致）
+logical-source = (fixture str) (path str) {
+    path = 'out/' - fixture - '.no'
+}
+
+; temp-source / temp-manifest / temp-audit / temp-bin: 临时产物路径
+temp-source = (fixture str) (path str) {
+    path = E2E-DIR - '/' - fixture - '.no'
+}
+
+temp-manifest = (fixture str) (path str) {
+    path = E2E-DIR - '/' - fixture - '.manifest.noml'
+}
+
+temp-audit = (fixture str) (path str) {
+    path = E2E-DIR - '/' - fixture - '.audit.noml'
+}
+
+temp-bin = (fixture str) (path str) {
+    path = E2E-DIR - '/' - fixture - '.bin'
+}
+
+; write-text: 写文件并返回是否成功
+write-text = (path str, text str) (written bool) {
+    written = false
+    r = fs.write-str(path, text)
+    r: {
+        ok -> written = it
+
+        -> _
+    }
+}
+
+; shell-ok: 外部命令退出码是否为 0
+shell-ok = (cmd str) (ok bool) {
+    code = process.shell(cmd)
+    ok = code == 0
+}
+
+; nast-count: canon arena 节点数（lower 是 1:1 映射）
+nast-count = (path str) (n i64) {
+    n = -1
+    arena = json.new()
+    valid = canon.build(path, arena)
+    valid -> n = canon.node-count(arena)
+}
+
+; noml-root-str: 读 audit.noml 顶层字符串字段
+noml-root-str = (text str, key str) (v str) {
+    v = ''
+    parsed = noml.parse(text)
+    parsed: {
+        ok -> {
+            d = it
+            got = d.get-str(key)
+            got: {
+                ok -> v = it
+
+                -> _
+            }
+        }
+
+        -> _
+    }
+}
+
+; report-gate: 读 audit.noml 的 gates.<key>
+report-gate = (text str, key str) (v str) {
+    v = ''
+    parsed = noml.parse(text)
+    parsed: {
+        ok -> {
+            d = it
+            p = d.get('gates')
+            p: {
+                ok -> {
+                    got = d.node-pool.get-str(it, key)
+                    got: {
+                        ok -> v = it
+
+                        -> _
+                    }
+                }
+
+                -> _
+            }
+        }
+
+        -> _
+    }
+}
+
+; report-verdict: 读 audit.noml 的 verdict
+report-verdict = (text str) (v str) {
+    v = noml-root-str(text, 'verdict')
+}
+
+; verdict-accepted: verdict 是否允许放行
+verdict-accepted = (text str) (yes bool) {
+    v = report-verdict(text)
+    yes = v == 'pass' || v == 'conditional-pass'
+}
+
+; manifest-count: manifest 中占位符数量
+manifest-count = (text str) (n i64) {
+    n = 0
+    parsed = noml.parse(text)
+    parsed: {
+        ok -> {
+            d = it
+            arr = d.get('placeholders')
+            arr: {
+                ok -> n = d.node-pool.len(it)
+
+                -> _
+            }
+        }
+
+        -> _
+    }
+}
+
+; run-fixture-from: 单 fixture 端到端运行（rast 路径可由调用方覆盖，用于 mod 图合并）
+; 可用字段：status / fixture / text / manifest / report / vet-ok / build-ok /
+;           write-ok / nodes / nast-nodes / placeholders / class-a / class-b / class-c
+run-fixture-from = (fixture str, rp str) (res json) {
+    res = json.new()
+    res.set-str('status', 'bad-input')
+    res.set-str('fixture', fixture)
+
+    os.mkdir(E2E-DIR, 493)
+
+    analysis = rast.analyze(rp)
+    status = json-str(analysis, 'status')
+    status == 'ok' -> {
+        logical = logical-source(fixture)
+        src = temp-source(fixture)
+        mpath = temp-manifest(fixture)
+        apath = temp-audit(fixture)
+        bpath = temp-bin(fixture)
+
+        b = emit.bundle(rp, logical)
+        text = json-str(b, 'text')
+        manifest = json-str(b, 'manifest')
+        ws = write-text(src, text)
+        wm = write-text(mpath, manifest)
+
+        bin = no-bin()
+        vet-ok = false
+        build-ok = false
+        ws && wm -> vet-ok = shell-ok(bin - ' vet --strict ' - src - ' >/dev/null 2>&1')
+        ws && wm -> build-ok = shell-ok(bin - ' build -o ' - bpath - ' ' - src - ' >/dev/null 2>&1')
+
+        rn = json-num(analysis, 'nodes')
+        nn = nast-count(rp)
+        ca = json-num(b, 'class-a')
+        cb = json-num(b, 'class-b')
+        cc = json-num(b, 'class-c')
+        report = audit.build(text, mpath, rn, nn, vet-ok, build-ok, ca, cb, cc)
+        wa = write-text(apath, report)
+        all-written = ws && wm && wa
+        all-written -> res.set-str('status', 'ok')
+        ! all-written -> res.set-str('status', 'write-failed')
+
+        res.set-str('text', text)
+        res.set-str('manifest', manifest)
+        res.set-str('report', report)
+        res.set-str('source-path', src)
+        res.set-str('manifest-path', mpath)
+        res.set-str('audit-path', apath)
+        res.set-bool('vet-ok', vet-ok)
+        res.set-bool('build-ok', build-ok)
+        res.set-bool('write-ok', all-written)
+        res.set-i64('nodes', rn)
+        res.set-i64('nast-nodes', nn)
+        res.set-i64('placeholders', json-num(b, 'placeholders'))
+        res.set-i64('class-a', ca)
+        res.set-i64('class-b', cb)
+        res.set-i64('class-c', cc)
+    }
+}
+
+; run-fixture: 默认 RAST 路径（无外部 mod 的普通 fixture）
+run-fixture = (fixture str) (res json) {
+    res = run-fixture-from(fixture, fixture-rast(fixture))
+}
+
+; merged-rast-path: mod 图合并后的临时 RAST 路径
+merged-rast-path = (fixture str) (path str) {
+    path = E2E-DIR - '/' - fixture - '.merged.rast.json'
+}
+
+; run-mod-graph-fixture: 先把外部 mod 合并成单一 RAST，再复用同一端到端流程
+; 合并失败返回 status=merge-failed，不静默降级。
+run-mod-graph-fixture = (fixture str) (res json) {
+    os.mkdir(E2E-DIR, 493)
+    mp = merged-rast-path(fixture)
+    m = modgraph.merge(fixture-rast(fixture), mp)
+    ok-v = m.get-bool('ok')
+    merge-ok = false
+    ok-v: {
+        ok -> merge-ok = it
+
+        -> _
+    }
+    merge-ok -> res = run-fixture-from(fixture, mp)
+    ! merge-ok -> {
+        res = json.new()
+        res.set-str('status', 'merge-failed')
+        res.set-str('fixture', fixture)
+    }
+}
+
+; emit-twice-same: 同一 RAST 重跑发射应字节一致（确定性）
+emit-twice-same = (fixture str) (yes bool) {
+    rp = fixture-rast(fixture)
+    a = emit.build(rp)
+    b = emit.build(rp)
+    yes = a == b
+}
+
+; read-text: 读文本文件
+read-text = (path str) (s str) {
+    s = ''
+    b = fs.read-file(path)
+    b.len() > 0 -> {
+        v = b.to-str()
+        v: {
+            ok -> s = it
+
+            -> _
+        }
+    }
+}
+
+; diff-runtime: 真实运行时差分（Rust 与生成 Nolang 同输入同输出）
+; 只在 P6~P10 数值/控制流 fixture 上可用；不进入默认测试套件（需 rustc）。
+DIFF-EXPR-NO-CALLS = 'print(add(2, 3).to-str())\nprint(mul-add(2, 3, 4).to-str())\n'
+DIFF-EXPR-RUST-CALLS = '    println!("{}", add(2, 3));\n    println!("{}", mul_add(2, 3, 4));\n'
+DIFF-EXPR-EXPECTED = '5\n10\n'
+DIFF-IF-NO-CALLS = 'print(max-of(7, 3).to-str())\nprint(max-of(3, 7).to-str())\nprint(bump-max(4, 9).to-str())\n'
+DIFF-IF-RUST-CALLS = '    println!("{}", max_of(7, 3));\n    println!("{}", max_of(3, 7));\n    println!("{}", bump_max(4, 9));\n'
+DIFF-IF-EXPECTED = '7\n7\n10\n'
+DIFF-IFSTMT-NO-CALLS = 'print(classify(7, 3).to-str())\nprint(classify(3, 7).to-str())\nprint(abs-if(0 - 9).to-str())\nprint(abs-if(5).to-str())\n'
+DIFF-IFSTMT-RUST-CALLS = '    println!("{}", classify(7, 3));\n    println!("{}", classify(3, 7));\n    println!("{}", abs_if(-9));\n    println!("{}", abs_if(5));\n'
+DIFF-IFSTMT-EXPECTED = '1\n2\n9\n5\n'
+DIFF-WHILE-NO-CALLS = 'print(sum-to(5).to-str())\nprint(sum-to(10).to-str())\nprint(countdown(5).to-str())\nprint(countdown(0).to-str())\n'
+DIFF-WHILE-RUST-CALLS = '    println!("{}", sum_to(5));\n    println!("{}", sum_to(10));\n    println!("{}", countdown(5));\n    println!("{}", countdown(0));\n'
+DIFF-WHILE-EXPECTED = '15\n55\n5\n0\n'
+DIFF-FOR-NO-CALLS = 'print(sum-range(5).to-str())\nprint(sum-range(0).to-str())\nprint(range-from(2, 5).to-str())\nprint(range-from(5, 2).to-str())\n'
+DIFF-FOR-RUST-CALLS = '    println!("{}", sum_range(5));\n    println!("{}", sum_range(0));\n    println!("{}", range_from(2, 5));\n    println!("{}", range_from(5, 2));\n'
+DIFF-FOR-EXPECTED = '10\n0\n9\n0\n'
+DIFF-CALL-NO-CALLS = 'print(identity(7).to-str())\nprint(add-one(7).to-str())\nprint(compose(7).to-str())\n'
+DIFF-CALL-RUST-CALLS = '    println!("{}", identity(7));\n    println!("{}", add_one(7));\n    println!("{}", compose(7));\n'
+DIFF-CALL-EXPECTED = '7\n8\n8\n'
+DIFF-MOD-NO-CALLS = 'print(scale(7).to-str())\nprint(mix(3, 4).to-str())\n'
+DIFF-MOD-RUST-CALLS = '    println!("{}", scale(7));\n    println!("{}", mix(3, 4));\n'
+DIFF-MOD-EXPECTED = '14\n10\n'
+DIFF-METHOD-NO-CALLS = 'print(double(7).to-str())\nprint(bumped(7, 5).to-str())\n'
+DIFF-METHOD-RUST-CALLS = '    println!("{}", double(7));\n    println!("{}", bumped(7, 5));\n'
+DIFF-METHOD-EXPECTED = '14\n12\n'
+DIFF-TRAIT-ITER-NO-CALLS = 'print(apply-closure(5).to-str())\nprint(iter-sum(5).to-str())\n'
+DIFF-TRAIT-ITER-RUST-CALLS = '    println!("{}", apply_closure(5));\n    println!("{}", iter_sum(5));\n'
+DIFF-TRAIT-ITER-EXPECTED = '8\n15\n'
+DIFF-ADAPTERS-NO-CALLS = 'print(filter-sum(6).to-str())\nprint(fold-sum(5).to-str())\nv []i64 = collect-even(6)\ns = 0\ni <- [0..v.len()): {\n\n    #{overflow=wrap}\n    s = s + v[i]\n}\nprint(s.to-str())\n'
+DIFF-ADAPTERS-RUST-CALLS = '    println!("{}", filter_sum(6));\n    println!("{}", fold_sum(5));\n    let v = collect_even(6);\n    let mut s = 0;\n    for x in v { s += x; }\n    println!("{}", s);\n'
+DIFF-ADAPTERS-EXPECTED = '6\n10\n6\n'
+DIFF-GENERICS-NO-CALLS = 'print(generic-scale(7).to-str())\n'
+DIFF-GENERICS-RUST-CALLS = '    println!("{}", generic_scale(7));\n'
+DIFF-GENERICS-EXPECTED = '21\n'
+DIFF-CAPTURE-NO-CALLS = 'print(capture-struct(10, 5).to-str())\n'
+DIFF-CAPTURE-RUST-CALLS = '    println!("{}", capture_struct(10, 5));\n'
+DIFF-CAPTURE-EXPECTED = '15\n'
+DIFF-CHAINS-NO-CALLS = 'print(map-filter-sum(6).to-str())\nprint(map-filter-sum(0).to-str())\nv []i64 = map-collect(5)\ns = 0\ni <- [0..v.len()): {\n\n    #{overflow=wrap}\n    s = s + v[i]\n}\nprint(s.to-str())\n'
+DIFF-CHAINS-RUST-CALLS = '    println!("{}", map_filter_sum(6));\n    println!("{}", map_filter_sum(0));\n    let v = map_collect(5);\n    let mut s = 0;\n    for x in v { s += x; }\n    println!("{}", s);\n'
+DIFF-CHAINS-EXPECTED = '12\n0\n20\n'
+DIFF-MONO-NO-CALLS = 'print(mono().to-str())\n'
+DIFF-MONO-RUST-CALLS = '    println!("{}", mono());\n'
+DIFF-MONO-EXPECTED = '7\n'
+DIFF-CONSTRAINTS-NO-CALLS = 'print(total(5).to-str())\nprint(capped(4).to-str())\n'
+DIFF-CONSTRAINTS-RUST-CALLS = '    println!("{}", total(5));\n    println!("{}", capped::<Item>(4));\n'
+DIFF-CONSTRAINTS-EXPECTED = '5\n5\n'
+DIFF-MORE-ADAPTERS-NO-CALLS = 'print(flat-sum(3).to-str())\nprint(zip-sum(3).to-str())\n'
+DIFF-MORE-ADAPTERS-RUST-CALLS = '    println!("{}", flat_sum(3));\n    println!("{}", zip_sum(3));\n'
+DIFF-MORE-ADAPTERS-EXPECTED = '9\n15\n'
+DIFF-MULTI-MONO-NO-CALLS = 'print(multi().to-str())\n'
+DIFF-MULTI-MONO-RUST-CALLS = '    println!("{}", multi());\n'
+DIFF-MULTI-MONO-EXPECTED = '11\n'
+DIFF-MULTI-INST-NO-CALLS = 'print(int-use().to-str())\n'
+DIFF-MULTI-INST-RUST-CALLS = '    println!("{}", int_use());\n'
+DIFF-MULTI-INST-EXPECTED = '4\n'
+DIFF-GENERIC-STRUCT-NO-CALLS = 'print(wrap-int(10).to-str())\nprint(wrap-float(2.5).to-str())\nprint(literal-int(4).to-str())\n'
+DIFF-GENERIC-STRUCT-RUST-CALLS = '    println!("{}", wrap_int(10));\n    println!("{}", wrap_float(2.5));\n    println!("{}", literal_int(4));\n'
+DIFF-GENERIC-STRUCT-EXPECTED = '11\n2.5\n4\n'
+DIFF-METHOD-MONO-NO-CALLS = 'print(int-value().to-str())\nprint(float-value().to-str())\nprint(combine-int().to-str())\nprint(wrapped-float().to-str())\n'
+DIFF-METHOD-MONO-RUST-CALLS = '    println!("{}", int_value());\n    println!("{}", float_value());\n    println!("{}", combine_int());\n    println!("{}", wrapped_float());\n'
+DIFF-METHOD-MONO-EXPECTED = '7\n1.25\n9\n5.5\n'
+DIFF-LOCAL-TY-NO-CALLS = 'print(int-via-local().to-str())\nprint(float-via-local().to-str())\nprint(local-int().to-str())\nprint(local-float().to-str())\n'
+DIFF-LOCAL-TY-RUST-CALLS = '    println!("{}", int_via_local());\n    println!("{}", float_via_local());\n    println!("{}", local_int());\n    println!("{}", local_float());\n'
+DIFF-LOCAL-TY-EXPECTED = '3\n0.5\n4\n1.5\n'
+DIFF-EXPR-TY-NO-CALLS = 'print(field-generic().to-str())\nprint(field-concrete().to-str())\nprint(field-float().to-str())\nprint(field-method().to-str())\nprint(if-expr(true).to-str())\nprint(if-expr(false).to-str())\nprint(binary-expr(5).to-str())\nprint(unary-neg(1.5).to-str())\nprint(cast-int(2.75).to-str())\nprint(annotated(11).to-str())\n'
+DIFF-EXPR-TY-RUST-CALLS = '    println!("{}", field_generic());\n    println!("{}", field_concrete());\n    println!("{}", field_float());\n    println!("{}", field_method());\n    println!("{}", if_expr(true));\n    println!("{}", if_expr(false));\n    println!("{}", binary_expr(5));\n    println!("{}", unary_neg(1.5));\n    println!("{}", cast_int(2.75));\n    println!("{}", annotated(11));\n'
+DIFF-EXPR-TY-EXPECTED = '4\n9\n1.5\n0.25\n6\n3\n17\n-1.5\n2\n11\n'
+
+DIFF-TUPLE-NO-CALLS = 'print(pair-sum(3, 4).to-str())\nprint(swap-sum(5, 7).to-str())\nprint(offset-sum(10, 20).to-str())\nprint(second-only(9, 12).to-str())\nprint(two-steps(4).to-str())\nprint(float-pair(1.5, 2.25).to-str())\n'
+DIFF-TUPLE-RUST-CALLS = '    println!("{}", pair_sum(3, 4));\n    println!("{}", swap_sum(5, 7));\n    println!("{}", offset_sum(10, 20));\n    println!("{}", second_only(9, 12));\n    println!("{}", two_steps(4));\n    println!("{}", float_pair(1.5, 2.25));\n'
+DIFF-TUPLE-EXPECTED = '7\n12\n51\n12\n14\n3.75\n'
+
+DIFF-TUPLE-RET-NO-CALLS = 'print(pair-sum(3, 4).to-str())\nprint(swapped-sum(3, 4).to-str())\nprint(hold-sum(3, 4).to-str())\nprint(early-sum(9).to-str())\nprint(early-sum(1).to-str())\nprint(frac-sum(2.0).to-str())\nprint(frac-gap(2.0).to-str())\nprint(echo-sum(5, 6).to-str())\n'
+DIFF-TUPLE-RET-RUST-CALLS = '    println!("{}", pair_sum(3, 4));\n    println!("{}", swapped_sum(3, 4));\n    println!("{}", hold_sum(3, 4));\n    println!("{}", early_sum(9));\n    println!("{}", early_sum(1));\n    println!("{}", frac_sum(2.0));\n    println!("{}", frac_gap(2.0));\n    println!("{}", echo_sum(5, 6));\n'
+DIFF-TUPLE-RET-EXPECTED = '7\n7\n7\n3\n3\n4\n2\n16\n'
+
+; P28：浮点溢出声明。inf/NaN 的**打印形式**两语言不同（Nolang `+Inf` / Rust `inf`），
+; 故不用字符串比对非有限值，改用「同一性比较」验证 IEEE 语义：
+;   有限值：inf > 1e20 成立、-inf < -1e20 成立、NaN != NaN。
+DIFF-FLOAT-NO-CALLS = 'print(ratio(1.0, 4.0).to-str())\nprint(scale(1.5).to-str())\nprint(shift(2.0).to-str())\nprint(affine(1.0).to-str())\nprint(per(4).to-str())\nprint(harmonic(2).to-str())\nprint(ramp(3).to-str())\ninf = ratio(1.0, 0.0)\nprint(inf > 100000000000000000000.0 ? \'inf-ok\' : \'inf-bad\')\nneg = ratio(-1.0, 0.0)\nprint(neg < -100000000000000000000.0 ? \'neg-ok\' : \'neg-bad\')\nnan = ratio(0.0, 0.0)\nprint(nan == nan ? \'nan-bad\' : \'nan-ok\')\n'
+DIFF-FLOAT-RUST-CALLS = '    println!("{}", ratio(1.0, 4.0));\n    println!("{}", scale(1.5));\n    println!("{}", shift(2.0));\n    println!("{}", affine(1.0));\n    println!("{}", per(4));\n    println!("{}", harmonic(2));\n    println!("{}", ramp(3));\n    let inf = ratio(1.0, 0.0);\n    println!("{}", if inf > 1.0e20 { "inf-ok" } else { "inf-bad" });\n    let neg = ratio(-1.0, 0.0);\n    println!("{}", if neg < -1.0e20 { "neg-ok" } else { "neg-bad" });\n    let nan = ratio(0.0, 0.0);\n    println!("{}", if nan == nan { "nan-bad" } else { "nan-ok" });\n'
+DIFF-FLOAT-EXPECTED = '0.25\n3.75\n0.75\n4.5\n0.25\n1.5\n0.75\ninf-ok\nneg-ok\nnan-ok\n'
+
+diff-runtime = (fx str, no-calls str, rust-calls str, expected str) (ok bool) {
+    ok = false
+    r = json.new()
+
+    ; mod 图 fixture 先合并外部 mod，再走同一差分流程
+    fx == 'min-file-mod' -> r = run-mod-graph-fixture(fx)
+    fx == 'min-tree-mod' -> r = run-mod-graph-fixture(fx)
+    fx != 'min-file-mod' && fx != 'min-tree-mod' -> r = run-fixture(fx)
+    json-str(r, 'status') == 'ok' -> {
+        src = temp-source(fx)
+        generated = read-text(src)
+        gen-len = generated.len()
+        gen-len > 0 -> {
+            drv = E2E-DIR - '/' - fx - '-driver.no'
+            w1 = write-text(drv, generated - '\n' - no-calls)
+            nb = no-bin()
+            nbin = E2E-DIR - '/' - fx - '-driver.bin'
+            nout = E2E-DIR - '/' - fx - '-no.out'
+            rust-src = E2E-DIR - '/' - fx - '-driver.rs'
+            rbin = E2E-DIR - '/' - fx - '-rust-bin'
+            rout = E2E-DIR - '/' - fx - '-rust.out'
+            source-rs = read-text('norust/tests/fixtures/' - fx - '/input.rs')
+            w2 = write-text(rust-src, source-rs - '\nfn main() {\n' - rust-calls - '}\n')
+
+            ; 外部 mod fixture：把子模块 .rs 复制到 driver 同目录，供 rustc 解析 mod math;
+            extra-ok = true
+            fx == 'min-file-mod' -> {
+                mb = fs.read-file('norust/tests/fixtures/min-file-mod/math.rs')
+                math-str str = ''
+                mdec = mb.to-str()
+                mdec: {
+                    ok -> math-str = it
+
+                    -> _
+                }
+                ew = fs.write-str(E2E-DIR - '/math.rs', math-str)
+                extra-ok = false
+                ew: {
+                    ok -> extra-ok = it
+
+                    -> _
+                }
+            }
+
+            ; 多级 mod fixture：driver 里 mod outer; → outer.rs（driver 同目录），
+            ; outer.rs 里 mod inner; → outer/inner.rs（模块文件同名子目录）。
+            fx == 'min-tree-mod' -> {
+                os.mkdir(E2E-DIR, 493)
+                outer-dir = E2E-DIR - '/outer'
+                os.mkdir(outer-dir, 493)
+                ob = fs.read-file('norust/tests/fixtures/min-tree-mod/outer.rs')
+                ib = fs.read-file('norust/tests/fixtures/min-tree-mod/outer/inner.rs')
+                outer-str str = ''
+                inner-str str = ''
+                odec = ob.to-str()
+                odec: {
+                    ok -> outer-str = it
+
+                    -> _
+                }
+                idec = ib.to-str()
+                idec: {
+                    ok -> inner-str = it
+
+                    -> _
+                }
+                ew1 = fs.write-str(E2E-DIR - '/outer.rs', outer-str)
+                ew2 = fs.write-str(outer-dir - '/inner.rs', inner-str)
+                extra-ok = false
+                ew1: {
+                    ok -> ew2: {
+                        ok -> extra-ok = it
+
+                        -> _
+                    }
+
+                    -> _
+                }
+            }
+            w1 && w2 && extra-ok -> {
+                bc = shell-ok(nb - ' build -o ' - nbin - ' ' - drv - ' >/dev/null 2>&1')
+                rc = process.shell('rustc -o ' - rbin - ' ' - rust-src - ' >/dev/null 2>&1') == 0
+                bc && rc -> {
+                    process.shell(nbin - ' > ' - nout - ' 2>/dev/null')
+                    process.shell(rbin - ' > ' - rout - ' 2>/dev/null')
+                    no-out = read-text(nout)
+                    rust-out = read-text(rout)
+                    ok = no-out == expected && rust-out == expected && no-out == rust-out
+                }
+            }
+        }
+    }
+}
+
+diff-min-expr = () (ok bool) {
+    ok = diff-runtime('min-expr', DIFF-EXPR-NO-CALLS, DIFF-EXPR-RUST-CALLS, DIFF-EXPR-EXPECTED)
+}
+
+diff-min-if = () (ok bool) {
+    ok = diff-runtime('min-if', DIFF-IF-NO-CALLS, DIFF-IF-RUST-CALLS, DIFF-IF-EXPECTED)
+}
+
+diff-min-if-stmt = () (ok bool) {
+    ok = diff-runtime('min-if-stmt', DIFF-IFSTMT-NO-CALLS, DIFF-IFSTMT-RUST-CALLS, DIFF-IFSTMT-EXPECTED)
+}
+
+diff-min-while = () (ok bool) {
+    ok = diff-runtime('min-while', DIFF-WHILE-NO-CALLS, DIFF-WHILE-RUST-CALLS, DIFF-WHILE-EXPECTED)
+}
+
+diff-min-for = () (ok bool) {
+    ok = diff-runtime('min-for', DIFF-FOR-NO-CALLS, DIFF-FOR-RUST-CALLS, DIFF-FOR-EXPECTED)
+}
+
+diff-min-call = () (ok bool) {
+    ok = diff-runtime('min-call', DIFF-CALL-NO-CALLS, DIFF-CALL-RUST-CALLS, DIFF-CALL-EXPECTED)
+}
+
+diff-min-mod = () (ok bool) {
+    ok = diff-runtime('min-mod', DIFF-MOD-NO-CALLS, DIFF-MOD-RUST-CALLS, DIFF-MOD-EXPECTED)
+}
+
+diff-min-method = () (ok bool) {
+    ok = diff-runtime('min-method', DIFF-METHOD-NO-CALLS, DIFF-METHOD-RUST-CALLS, DIFF-METHOD-EXPECTED)
+}
+
+diff-min-trait-iter = () (ok bool) {
+    ok = diff-runtime('min-trait-iter', DIFF-TRAIT-ITER-NO-CALLS, DIFF-TRAIT-ITER-RUST-CALLS, DIFF-TRAIT-ITER-EXPECTED)
+}
+
+diff-min-adapters = () (ok bool) {
+    ok = diff-runtime('min-adapters', DIFF-ADAPTERS-NO-CALLS, DIFF-ADAPTERS-RUST-CALLS, DIFF-ADAPTERS-EXPECTED)
+}
+
+diff-min-generics = () (ok bool) {
+    ok = diff-runtime('min-generics', DIFF-GENERICS-NO-CALLS, DIFF-GENERICS-RUST-CALLS, DIFF-GENERICS-EXPECTED)
+}
+
+diff-min-capture = () (ok bool) {
+    ok = diff-runtime('min-capture', DIFF-CAPTURE-NO-CALLS, DIFF-CAPTURE-RUST-CALLS, DIFF-CAPTURE-EXPECTED)
+}
+
+diff-min-chains = () (ok bool) {
+    ok = diff-runtime('min-chains', DIFF-CHAINS-NO-CALLS, DIFF-CHAINS-RUST-CALLS, DIFF-CHAINS-EXPECTED)
+}
+
+diff-min-mono = () (ok bool) {
+    ok = diff-runtime('min-mono', DIFF-MONO-NO-CALLS, DIFF-MONO-RUST-CALLS, DIFF-MONO-EXPECTED)
+}
+
+diff-min-constraints = () (ok bool) {
+    ok = diff-runtime('min-constraints', DIFF-CONSTRAINTS-NO-CALLS, DIFF-CONSTRAINTS-RUST-CALLS, DIFF-CONSTRAINTS-EXPECTED)
+}
+
+diff-min-more-adapters = () (ok bool) {
+    ok = diff-runtime('min-more-adapters', DIFF-MORE-ADAPTERS-NO-CALLS, DIFF-MORE-ADAPTERS-RUST-CALLS, DIFF-MORE-ADAPTERS-EXPECTED)
+}
+
+diff-min-local-ty = () (ok bool) {
+    ok = diff-runtime('min-local-ty', DIFF-LOCAL-TY-NO-CALLS, DIFF-LOCAL-TY-RUST-CALLS, DIFF-LOCAL-TY-EXPECTED)
+}
+
+diff-min-expr-ty = () (ok bool) {
+    ok = diff-runtime('min-expr-ty', DIFF-EXPR-TY-NO-CALLS, DIFF-EXPR-TY-RUST-CALLS, DIFF-EXPR-TY-EXPECTED)
+}
+
+diff-min-tuple = () (ok bool) {
+    ok = diff-runtime('min-tuple', DIFF-TUPLE-NO-CALLS, DIFF-TUPLE-RUST-CALLS, DIFF-TUPLE-EXPECTED)
+}
+
+diff-min-tuple-ret = () (ok bool) {
+    ok = diff-runtime('min-tuple-ret', DIFF-TUPLE-RET-NO-CALLS, DIFF-TUPLE-RET-RUST-CALLS, DIFF-TUPLE-RET-EXPECTED)
+}
+
+diff-min-float = () (ok bool) {
+    ok = diff-runtime('min-float', DIFF-FLOAT-NO-CALLS, DIFF-FLOAT-RUST-CALLS, DIFF-FLOAT-EXPECTED)
+}
+
+diff-min-method-mono = () (ok bool) {
+    ok = diff-runtime('min-method-mono', DIFF-METHOD-MONO-NO-CALLS, DIFF-METHOD-MONO-RUST-CALLS, DIFF-METHOD-MONO-EXPECTED)
+}
+
+diff-min-generic-struct = () (ok bool) {
+    ok = diff-runtime('min-generic-struct', DIFF-GENERIC-STRUCT-NO-CALLS, DIFF-GENERIC-STRUCT-RUST-CALLS, DIFF-GENERIC-STRUCT-EXPECTED)
+}
+
+diff-min-multi-inst = () (ok bool) {
+    ok = diff-runtime('min-multi-inst', DIFF-MULTI-INST-NO-CALLS, DIFF-MULTI-INST-RUST-CALLS, DIFF-MULTI-INST-EXPECTED)
+}
+
+diff-min-multi-mono = () (ok bool) {
+    ok = diff-runtime('min-multi-mono', DIFF-MULTI-MONO-NO-CALLS, DIFF-MULTI-MONO-RUST-CALLS, DIFF-MULTI-MONO-EXPECTED)
+}
+
+diff-min-file-mod = () (ok bool) {
+    ok = diff-runtime('min-file-mod', DIFF-MOD-NO-CALLS, DIFF-MOD-RUST-CALLS, DIFF-MOD-EXPECTED)
+}
+
+diff-min-tree-mod = () (ok bool) {
+    ok = diff-runtime('min-tree-mod', DIFF-MOD-NO-CALLS, DIFF-MOD-RUST-CALLS, DIFF-MOD-EXPECTED)
+}

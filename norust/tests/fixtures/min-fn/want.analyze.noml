@@ -1,0 +1,8 @@
+; golden — 按计数契约独立计算（Python 实现），非工具输出拷贝
+{
+  status: 'ok'
+  version-ok: true
+  items: 1
+  nodes: 48
+  source: 'input.rs'
+}

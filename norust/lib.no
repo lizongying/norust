@@ -1,0 +1,15 @@
+; norust public API
+@ norust/src/rast
+@ norust/src/ir
+@ norust/src/canon
+@ norust/src/lower
+@ norust/src/emit
+@ norust/src/rules
+@ norust/src/placeholder
+@ norust/src/audit
+@ norust/src/registry
+@ norust/src/e2e
+@ norust/src/expr
+@ norust/src/mono
+@ norust/src/modgraph
+@ norust/tests/assert

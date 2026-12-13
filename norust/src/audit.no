@@ -1,0 +1,208 @@
+; audit.no — 生成结果的 L1~L4 审核 + audit.noml（P3 + P4 coverage）
+;
+; L1 structure : begin/end 标记配对、id 唯一、manifest 声明数一致
+; L2 consistency : NAST 节点数不超过 RAST 节点数
+; L3 vet/build : 由调用方实际执行 no vet --strict / no build 后传入结果
+; L4 ast shape : 预留，当前固定 warn（未接入 no ast 规范化比对）
+; coverage     : A/B/C 降级占比，C 类占比超过阈值则 c-ratio gate = fail
+;
+; 所有键为裸键；verdict 为 pass / conditional-pass / fail。
+
+# std/fs
+# std/noml
+# norust/src/ir
+
+AUDIT-SCHEMA = 'r2no-audit/1'
+C-RATIO-THRESHOLD = 0.35
+
+; sub-count: 统计 marker 在 text 中出现次数（用 replace 长度差计算）
+sub-count = (text str, marker str) (n i64) {
+    stripped = text.replace-str(marker, '')
+
+    #{overflow=wrap}
+    raw = text.len() - stripped.len()
+    diff = raw: {
+        ok -> it
+
+        -> 0
+    }
+    mlen = marker.len()
+
+    #{overflow=wrap}
+    q = diff / mlen
+    n = q: {
+        ok -> it
+
+        -> 0
+    }
+}
+
+; read-manifest: 每次重新 parse，避免 noml.doc.get-* 消费句柄后复用
+read-manifest = (path str) (d noml.doc) {
+    d = noml.new()
+    bytes = fs.read-file(path)
+    bytes.len() == 0 -> return
+    s = bytes.to-str()
+    s: {
+        ok -> {
+            parsed = noml.parse(it)
+            parsed: {
+                ok -> d = it
+
+                -> _
+            }
+        }
+
+        -> _
+    }
+}
+
+; manifest-count: manifest 中声明的占位符数量
+manifest-count = (path str) (n i64) {
+    n = 0
+    d = read-manifest(path)
+    arr = d.get('placeholders')
+    arr: {
+        ok -> n = d.node-pool.len(it)
+
+        -> _
+    }
+}
+
+; entry-field: 读取第 i 个占位符的字符串字段
+entry-field = (path str, i i64, key str) (v str) {
+    v = ''
+    d = read-manifest(path)
+    arr = d.get('placeholders')
+    arr: {
+        ok -> {
+            ap = it
+            nd = d.node-pool.at(ap, i)
+            nd: {
+                ok -> {
+                    got = d.node-pool.get-str(it, key)
+                    got: {
+                        ok -> v = it
+
+                        -> _
+                    }
+                }
+
+                -> _
+            }
+        }
+
+        -> _
+    }
+}
+
+; ids-unique: 检查所有占位符 id 两两不同
+ids-unique = (path str, cnt i64) (yes bool) {
+    yes = true
+    i = 0
+    (i < cnt) {
+        a = entry-field(path, i, 'id')
+        j = 0
+        (j < cnt) {
+            j > i -> {
+                b = entry-field(path, j, 'id')
+                a == b -> yes = false
+            }
+            j = ir.inc(j)
+        }
+        i = ir.inc(i)
+    }
+}
+
+; reason-count: 按原因码统计
+reason-count = (path str, cnt i64, reason str) (n i64) {
+    n = 0
+    i = 0
+    (i < cnt) {
+        r = entry-field(path, i, 'reason')
+        r == reason -> n = ir.inc(n)
+        i = ir.inc(i)
+    }
+}
+
+; gate-name: bool → pass / fail
+gate-name = (ok bool) (s str) {
+    s = 'fail'
+    ok -> s = 'pass'
+}
+
+; add2: 安全整数加法（?i64 存独立变量再解包到输出参数）
+add2 = (a i64, b i64) (c i64) {
+
+    #{overflow=wrap}
+    t = a + b
+    c = t: {
+        ok -> it
+
+        -> a
+    }
+}
+
+; build: 汇总审核结果，返回 audit.noml 文本
+; ca/cb/cc 为 A/B/C 类 item 计数（由 emit.bundle 统计后传入）
+build = (source str, manifest-path str, rast-nodes i64, nast-nodes i64, vet-ok bool, build-ok bool, ca i64, cb i64, cc i64) (s str) {
+    declared = manifest-count(manifest-path)
+    begins = sub-count(source, '; ==== R2NO-TODO id=')
+    ends = sub-count(source, '; ==== END R2NO-TODO ')
+    unique = ids-unique(manifest-path, declared)
+    l1 = begins == declared && ends == declared && unique
+    l2 = nast-nodes <= rast-nodes
+    l3 = vet-ok && build-ok
+
+    total = add2(add2(ca, cb), cc)
+
+    #{overflow=inf}
+    cov-a = ca.to-f64() / total.to-f64()
+
+    #{overflow=inf}
+    cov-b = cb.to-f64() / total.to-f64()
+
+    #{overflow=inf}
+    cov-c = cc.to-f64() / total.to-f64()
+    c-ok = cov-c <= C-RATIO-THRESHOLD
+
+    d = noml.new()
+    root = d.new-obj()
+    d.put(root, 'schema', d.new-str(AUDIT-SCHEMA))
+
+    counts = d.new-obj()
+    d.put(counts, 'rast-nodes', d.new-num(rast-nodes.to-f64()))
+    d.put(counts, 'nast-nodes', d.new-num(nast-nodes.to-f64()))
+    d.put(counts, 'placeholders', d.new-num(declared.to-f64()))
+    d.put(root, 'counts', counts)
+
+    reasons = d.new-obj()
+    d.put(reasons, 'trait', d.new-num(reason-count(manifest-path, declared, 'trait').to-f64()))
+    d.put(reasons, 'unknown', d.new-num(reason-count(manifest-path, declared, 'unknown').to-f64()))
+    d.put(root, 'by-reason', reasons)
+
+    coverage = d.new-obj()
+    d.put(coverage, 'a', d.new-num(cov-a))
+    d.put(coverage, 'b', d.new-num(cov-b))
+    d.put(coverage, 'c', d.new-num(cov-c))
+    d.put(root, 'coverage', coverage)
+
+    gates = d.new-obj()
+    d.put(gates, 'l1-structure', d.new-str(gate-name(l1)))
+    d.put(gates, 'l2-consistency', d.new-str(gate-name(l2)))
+    d.put(gates, 'l3-vet', d.new-str(gate-name(vet-ok)))
+    d.put(gates, 'l3-build', d.new-str(gate-name(build-ok)))
+    d.put(gates, 'l4-ast-shape', d.new-str('warn'))
+    d.put(gates, 'c-ratio', d.new-str(gate-name(c-ok)))
+    d.put(root, 'gates', gates)
+
+    verdict = 'conditional-pass'
+    ! l1 -> verdict = 'fail'
+    ! l2 -> verdict = 'fail'
+    ! l3 -> verdict = 'fail'
+    l1 && l2 && l3 -> verdict = 'conditional-pass'
+    d.put(root, 'verdict', d.new-str(verdict))
+
+    d.set-root(root)
+    s = d.stringify()
+}

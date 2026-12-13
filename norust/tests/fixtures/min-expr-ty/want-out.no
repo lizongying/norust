@@ -1,0 +1,114 @@
+; rust2no P28 output
+holder-i64 {
+    value i64
+    tag i64
+}
+
+holder-f64 {
+    value f64
+    tag i64
+}
+
+; r2no: inherent impl holder -> methods (ownership/lifetime degraded)
+holder-i64.make = (v i64, t i64) (r holder-i64) {
+    r2no-s0 = holder-i64{
+        value: v
+        tag: t
+    }
+    r = r2no-s0
+}
+
+holder-i64.value-of = () (r i64) {
+    r = .value
+}
+
+holder-f64.make = (v f64, t i64) (r holder-f64) {
+    r2no-s0 = holder-f64{
+        value: v
+        tag: t
+    }
+    r = r2no-s0
+}
+
+holder-f64.value-of = () (r f64) {
+    r = .value
+}
+
+same-i64 = (x i64) (r i64) {
+    r = x
+}
+
+same-f64 = (x f64) (r f64) {
+    r = x
+}
+
+field-generic = () (r i64) {
+    h = holder-i64.make(4, 9)
+    v = h.value
+    r = same-i64(v)
+}
+
+field-concrete = () (r i64) {
+    h = holder-i64.make(4, 9)
+    t = h.tag
+    r = same-i64(t)
+}
+
+field-float = () (r f64) {
+    h = holder-f64.make(1.5, 2)
+    v = h.value
+    r = same-f64(v)
+}
+
+field-method = () (r f64) {
+    h = holder-f64.make(0.25, 8)
+    v = h.value-of()
+    r = same-f64(v)
+}
+
+if-expr = (flag bool) (r i64) {
+    h = holder-i64.make(6, 3)
+    r2no-v0 = h.tag
+    flag -> {
+        r2no-v0 = h.value
+    }
+    v = r2no-v0
+    r = same-i64(v)
+}
+
+binary-expr = (a i64) (r i64) {
+    h = holder-i64.make(a, 2)
+
+    #{overflow=wrap}
+    r2no-t0 = h.value * 3
+    r2no-v0 = r2no-t0: {
+        ok -> it
+
+        -> 0
+    }
+
+    #{overflow=wrap}
+    r2no-t1 = r2no-v0 + h.tag
+    r2no-v1 = r2no-t1: {
+        ok -> it
+
+        -> 0
+    }
+    v = r2no-v1
+    r = same-i64(v)
+}
+
+unary-neg = (x f64) (r f64) {
+    y = -(x)
+    r = same-f64(y)
+}
+
+cast-int = (x f64) (r i64) {
+    y = x.to-i64()
+    r = same-i64(y)
+}
+
+annotated = (a i64) (r i64) {
+    v = a
+    r = same-i64(v)
+}

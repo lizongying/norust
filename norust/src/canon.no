@@ -1,0 +1,102 @@
+; canon.no — RAST.json → canonical arena IR
+;
+; RAST 侧用 json-pool 低层 API 按节点下标遍历（无深拷贝）；
+; 输出 arena 是 json 数组，节点 id = 数组下标。json 池是指针字段，
+; 直接对传入 arena 调用 arr-push 即可原地累积，避免输出参数深拷贝。
+
+# std/fs
+# std/json
+# norust/src/ir
+
+SCHEMA-VERSION = '0.3.2'
+
+; new-arena: 新建空 arena
+new-arena = () (arena json) {
+    arena = json.new()
+}
+
+; push-node: 以可变方法把 canonical 节点追加到 arena。
+; 用 (self) 明确声明写接收者，避免 inparmut lint 拒绝普通函数改输入参数。
+json.push-node = (kind str, text str, parent i64, depth i64) (self) {
+    n = ir.make-node(kind, text, parent, depth)
+    .arr-push(n)
+}
+
+; walk: 深度优先遍历 pool 子树；每个 json 节点恰好产生一个 IR 节点
+; 同样声明为 (self) 可变方法，递归时把写权限沿着接收者传下去。
+json.walk = (p json.pool, idx i64, parent i64, depth i64) (self) {
+    k = p.get-kind(idx)
+    kn = ir.kind-name(k)
+    text = ''
+    k != ir.K-ARR && k != ir.K-OBJ -> text = p.stringify(idx)
+    self-id = .arr-len()
+    .push-node(kn, text, parent, depth)
+
+    ; 直接走 pool 的边表（first/ec/en），避免高层 get/arr-get 的深拷贝。
+    ; 边表顺序即 JSON 成员 / 数组元素顺序，故遍历是确定性的。
+    node = p.nodes[idx]
+    edge = -1
+    edge = node: {
+        ok -> node.first
+
+        -> -1
+    }
+    (edge != -1) {
+        child = p.ec[edge]
+        child: {
+            ok -> .walk(p, it, self-id, ir.inc(depth))
+
+            -> _
+        }
+        nx = p.en[edge]
+        edge = nx: {
+            ok -> it
+
+            -> -1
+        }
+    }
+}
+
+; build: 读 RAST.json → 校验 schema → 就地填充 arena，返回 valid
+build = (path str, arena json) (valid bool) {
+    valid = false
+    bytes = fs.read-file(path)
+    bytes.len() > 0 -> {
+        s = bytes.to-str()
+        s: {
+            ok -> {
+                p = json.new-pool()
+                root-idx, _, parsed = p.parse(it, 0)
+                parsed -> {
+                    mark = p.get-key(root-idx, '_syn-serde')
+                    mark: {
+                        ok -> {
+                            sv = p.get-str(it)
+                            sv: {
+                                ok -> {
+                                    sv == SCHEMA-VERSION -> {
+                                        arena.walk(p, root-idx, ir.root-parent(), 0)
+                                        valid = true
+                                    }
+
+                                    -> valid = false
+                                }
+
+                                -> valid = false
+                            }
+                        }
+
+                        -> valid = false
+                    }
+                }
+            }
+
+            -> valid = false
+        }
+    }
+}
+
+; node-count: arena 节点数（id 上界）
+node-count = (arena json) (n i64) {
+    n = arena.arr-len()
+}

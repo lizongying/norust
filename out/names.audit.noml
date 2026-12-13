@@ -1,0 +1,26 @@
+{
+  schema: 'r2no-audit/1'
+  counts: {
+    rast-nodes: 1813
+    nast-nodes: 1813
+    placeholders: 2
+  }
+  by-reason: {
+    trait: 2
+    unknown: 0
+  }
+  coverage: {
+    a: 0.2
+    b: 0.6
+    c: 0.2
+  }
+  gates: {
+    l1-structure: 'pass'
+    l2-consistency: 'pass'
+    l3-vet: 'pass'
+    l3-build: 'pass'
+    l4-ast-shape: 'warn'
+    c-ratio: 'pass'
+  }
+  verdict: 'conditional-pass'
+}

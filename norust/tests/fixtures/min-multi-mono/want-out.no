@@ -1,0 +1,16 @@
+; rust2no P28 output
+choose-i64-f64-i64 = (a i64, b f64, c i64) (r i64) {
+    r = a
+}
+
+apply-i64-f64 = (a i64, b f64) (r i64) {
+    r = choose-i64-f64-i64(a, b, 9)
+}
+
+wrap-i64-f64 = (a i64, b f64) (r i64) {
+    r = apply-i64-f64(a, b)
+}
+
+multi = () (r i64) {
+    r = wrap-i64-f64(11, 1.5)
+}

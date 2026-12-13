@@ -1,0 +1,76 @@
+; P1 测试：canonical arena IR / lower 节点守恒 + 确定性 + crate 注册表
+; 期望节点数读自 want.analyze.noml（独立计算的规范值）
+
+# std/fs
+# std/noml
+# norust/tests/assert
+# norust/src/canon
+# norust/src/lower
+# norust/src/registry
+
+; golden 单字段读取：doc.get-* 消费句柄，故每次取值都重新 parse
+golden-nodes = (path str) (v i64) {
+    v = -99999
+    b = fs.read-file(path)
+    b.len() > 0 -> {
+        s = b.to-str()
+        s: {
+            ok -> {
+                d = noml.parse(it)
+                d: {
+                    ok -> {
+                        got = it.get-i64('nodes')
+                        v = got: {
+                            ok -> it
+
+                            -> -99999
+                        }
+                    }
+
+                    -> v = -99999
+                }
+            }
+
+            -> v = -99999
+        }
+    }
+}
+
+check-fixture = (cname str, want-nodes i64) {
+    rast-path = 'norust/tests/fixtures/' - cname - '/rast.json'
+
+    arena = canon.new-arena()
+    valid = canon.build(rast-path, arena)
+    assert.assert-true(valid, cname - ' canon valid')
+
+    cn = canon.node-count(arena)
+    assert.assert-eq(cn, want-nodes, cname - ' canon node count')
+
+    nast = lower.build(arena)
+    nn = lower.node-count(nast)
+    assert.assert-eq(nn, want-nodes, cname - ' lower node count')
+
+    ; 确定性：同一 RAST 重跑，arena / NAST 文本逐字节一致
+    arena2 = canon.new-arena()
+    valid2 = canon.build(rast-path, arena2)
+    assert.assert-true(valid2, cname - ' canon deterministic valid')
+    a1 = arena.stringify()
+    a2 = arena2.stringify()
+    assert.assert-str-eq(a1, a2, cname - ' canon deterministic')
+    n1 = nast.stringify()
+    nast2 = lower.build(arena2)
+    n2 = nast2.stringify()
+    assert.assert-str-eq(n1, n2, cname - ' lower deterministic')
+}
+
+check-fixture('min-fn', golden-nodes('norust/tests/fixtures/min-fn/want.analyze.noml'))
+check-fixture('names-lib', golden-nodes('norust/tests/fixtures/names-lib/want.analyze.noml'))
+
+; 用户只需输入 crate 名：注册表把 names 映射到 names-lib fixture
+assert.assert-true(registry.known('names'), 'registry knows names')
+assert.assert-true(! registry.known('unknown-crate'), 'registry rejects unknown')
+assert.assert-str-eq(registry.rast-path('names'), 'norust/tests/fixtures/names-lib/rast.json', 'registry names path')
+
+assert.summary()
+fcount = assert.failed-count()
+fcount > 0 -> exit(1)

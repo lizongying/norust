@@ -1,0 +1,87 @@
+; P22 测试：泛型 struct / impl<T> 单态化端到端门禁
+; 单独成文件，避开 60s 硬超时。
+; 全链路：rast.analyze -> emit.bundle -> 写 tmp/ -> no vet/build -> audit.build。
+; golden 是独立写定的规范源码；篡改 want-out.no 必须让本测试失败。
+
+# std/fs
+# std/json
+# norust/tests/assert
+# norust/src/e2e
+
+read-text = (path str) (s str) {
+    s = ''
+    b = fs.read-file(path)
+    b.len() > 0 -> {
+        v = b.to-str()
+        v: {
+            ok -> s = it
+
+            -> _
+        }
+    }
+}
+
+res-str = (j json, key str) (s str) {
+    s = ''
+    got = j.get-str(key)
+    got: {
+        ok -> s = it
+
+        -> _
+    }
+}
+
+res-num = (j json, key str) (n i64) {
+    n = -1
+    got = j.get-i64(key)
+    got: {
+        ok -> n = it
+
+        -> _
+    }
+}
+
+res-bool = (j json, key str) (v bool) {
+    v = false
+    got = j.get-bool(key)
+    got: {
+        ok -> v = it
+
+        -> _
+    }
+}
+
+check-p22-fixture = (fx str, ph i64, ca i64, cb i64, cc i64) {
+    result = e2e.run-fixture(fx)
+    assert.assert-str-eq(res-str(result, 'status'), 'ok', fx - ' e2e status')
+    assert.assert-true(res-bool(result, 'vet-ok'), fx - ' e2e vet')
+    assert.assert-true(res-bool(result, 'build-ok'), fx - ' e2e build')
+    assert.assert-true(res-bool(result, 'write-ok'), fx - ' e2e write')
+
+    want = read-text('norust/tests/fixtures/' - fx - '/want-out.no')
+    assert.assert-true(want.len() > 0, fx - ' want-out.no loaded')
+    assert.assert-str-eq(res-str(result, 'text'), want, fx - ' e2e source golden')
+
+    manifest = res-str(result, 'manifest')
+    assert.assert-eq(e2e.manifest-count(manifest), ph, fx - ' e2e placeholder count')
+    assert.assert-eq(res-num(result, 'placeholders'), ph, fx - ' e2e bundle placeholder count')
+    assert.assert-eq(res-num(result, 'class-a'), ca, fx - ' e2e class a')
+    assert.assert-eq(res-num(result, 'class-b'), cb, fx - ' e2e class b')
+    assert.assert-eq(res-num(result, 'class-c'), cc, fx - ' e2e class c')
+
+    report = res-str(result, 'report')
+    assert.assert-str-eq(e2e.report-gate(report, 'l1-structure'), 'pass', fx - ' e2e l1')
+    assert.assert-str-eq(e2e.report-gate(report, 'l2-consistency'), 'pass', fx - ' e2e l2')
+    assert.assert-str-eq(e2e.report-gate(report, 'l3-vet'), 'pass', fx - ' e2e l3 vet')
+    assert.assert-str-eq(e2e.report-gate(report, 'l3-build'), 'pass', fx - ' e2e l3 build')
+    assert.assert-str-eq(e2e.report-gate(report, 'l4-ast-shape'), 'warn', fx - ' e2e l4 warn')
+    assert.assert-true(e2e.verdict-accepted(report), fx - ' e2e verdict accepted')
+    assert.assert-true(e2e.emit-twice-same(fx), fx - ' deterministic emit')
+}
+
+; ph / class-a / class-b / class-c 由 e2e.run-fixture 契约实测确定。
+check-p22-fixture('min-generic-struct', 0, 4, 1, 0)
+
+assert.summary()
+fcount = assert.failed-count()
+fcount > 0 -> exit(1)

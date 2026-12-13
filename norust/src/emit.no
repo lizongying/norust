@@ -1,0 +1,663 @@
+; emit.no — canonical/NAST → Nolang 源码文本（P2 A 类 + P3 占位符 + P4 B 类降级 + P11 控制流/调用 + P12/13/14 mod 图）
+;
+; A 类骨架：
+;   fn     → 函数签名 + i64 命名输出 + 0 值体
+;   struct → 结构体字段（类型降级为 str / i64）
+; B 类降级（P4，rules.no，丢失语义用注释记录）：
+;   use / const / enum / inherent impl → 真实骨架，无占位符
+; C 类 item（保留占位符）：
+;   trait impl / macro / 未知 → R2NO-TODO 占位符块 + manifest 条目
+; P6~P10 由 expr.no 降级函数体（数值类型）；不可映射节点仍走占位符/注释。
+
+# std/fs
+# std/json
+# norust/src/ir
+# norust/src/rast
+# norust/src/rules
+# norust/src/placeholder
+# norust/src/expr
+# norust/src/mono
+
+HEADER = '; rust2no P28 output\n'
+
+; add-line: 追加一行，保证确定性换行
+add-line = (text str, line str) (out str) {
+    out = text - line - '\n'
+}
+
+; starts-with-comment: 顶层 piece 是否以 `;` 注释开头
+starts-with-comment = (s str) (yes bool) {
+    yes = false
+    s.len() > 0 -> yes = s.slice(0, 1) == ';'
+}
+
+; separator-added: append-piece 会在 piece 前插入多少空行
+separator-added = (piece str, emitted i64, prev-closed bool) (n i64) {
+    n = 0
+    emitted > 0 && (prev-closed || starts-with-comment(piece)) -> n = 1
+}
+
+; append-piece: 按 no fmt 的稳定风格在顶层块之间插入空行
+; 规则：上块以 `}` 结束，或当前块以注释开头时插一个空行；首块不插。
+append-piece = (text str, piece str, emitted i64, prev-closed bool) (out str, added i64) {
+    out = text
+    added = separator-added(piece, emitted, prev-closed)
+    added == 1 -> out = add-line(out, '')
+    out = out - piece
+}
+
+; add-i64: 安全整数加法
+add-i64 = (a i64, b i64) (c i64) {
+
+    #{overflow=wrap}
+    t = a + b
+    c = t: {
+        ok -> it
+
+        -> a
+    }
+}
+
+; line-count: 统计文本中的换行数量（用于 manifest 的 output-loc）
+line-count = (s str) (n i64) {
+    n = 0
+    c <- s: {
+        c == '\n' -> n = ir.inc(n)
+    }
+}
+
+; get-str-or: 安全读取字符串字段
+get-str-or = (node json, key str, fallback str) (v str) {
+    v = fallback
+    got = node.get-str(key)
+    got: {
+        ok -> v = it
+
+        -> _
+    }
+}
+
+; get-child-or: 安全读取子 json，缺失时返回 null json
+get-child-or = (node json, key str) (v json) {
+    v = json.new()
+    got = node.get(key)
+    got: {
+        ok -> v = it
+
+        -> _
+    }
+}
+
+; normalize-name: Rust ident → Nolang 名称（小写 + 下划线转中划线）
+normalize-name = (s str) (out str) {
+    lower = s.to-lower()
+    out = lower.replace-str('_', '-')
+}
+
+; type-from-ident: Rust 标量类型名 → Nolang 类型名
+type-from-ident = (name str) (t str) {
+    t = 'str'
+    name == 'bool' -> t = 'bool'
+    name == 'u8' || name == 'u16' || name == 'u32' || name == 'u64' || name == 'usize' -> t = 'i64'
+    name == 'i8' || name == 'i16' || name == 'i32' || name == 'i64' || name == 'isize' -> t = 'i64'
+    name == 'f32' || name == 'f64' -> t = 'f64'
+}
+
+; type-arg-ty: 泛型 path 的第一个 type 实参 → Nolang 类型名
+type-arg-ty = (node json) (t str) {
+    t = ''
+    arguments = get-child-or(node, 'arguments')
+    bracketed = get-child-or(arguments, 'angle_bracketed')
+    args = get-child-or(bracketed, 'args')
+    av = args.arr-get(0)
+    av: {
+        ok -> {
+            arg json = it
+            t = type-from-node(get-child-or(arg, 'type'))
+        }
+
+        -> _
+    }
+}
+
+; type-from-node: syn type 节点 → Nolang 类型名
+; 引用 / slice / tuple 在 P2 一律降级为 str；path 取首段 ident 映射。
+; Vec<T> → []T（P17 collect）。
+type-from-node = (node json) (t str) {
+    t = 'str'
+    k = ''
+    kv = node.obj-key(0)
+    k = kv: {
+        ok -> it
+
+        -> ''
+    }
+    k == 'path' -> {
+        p = get-child-or(node, 'path')
+        segs = get-child-or(p, 'segments')
+        first = segs.arr-get(0)
+        first: {
+            ok -> {
+                seg json = it
+                ident = get-str-or(seg, 'ident', '')
+                t = type-from-ident(ident)
+                ident == 'Vec' -> {
+                    elem = type-arg-ty(seg)
+                    elem != '' -> t = '[]' - elem
+                }
+            }
+
+            -> _
+        }
+    }
+}
+
+; has-assoc-where: fn 的 where 约束是否含关联类型（如 T: Summary<Output = i64>）
+has-assoc-where = (f json) (yes bool) {
+    yes = false
+    g = f.get('generics')
+    g: {
+        ok -> {
+            gen json = it
+            wc = get-child-or(gen, 'where_clause')
+            s = wc.stringify()
+            s.contains('assoc_type') -> yes = true
+        }
+
+        -> _
+    }
+}
+
+; is-numeric-ty: 是否可降级函数体的值类型（数值 + bool + P17 collect 的 []T）
+is-numeric-ty = (t str) (yes bool) {
+    yes = false
+    t == 'i64' -> yes = true
+    t == 'f64' -> yes = true
+    t == 'bool' -> yes = true
+    t == '[]i64' -> yes = true
+    t == '[]f64' -> yes = true
+}
+
+; param-name: typed pat.ident.ident → 参数名
+param-name = (typed json) (name str) {
+    name = 'arg'
+    pat = get-child-or(typed, 'pat')
+    ident = get-child-or(pat, 'ident')
+    name = get-str-or(ident, 'ident', 'arg')
+}
+
+; emit-fn: 发射函数（A 类骨架；数值函数启用 P6 语句/表达式降级）
+; prefix 为模块前缀（P12）：空串表示顶层函数，'math' 表示 fn → math-fn。
+; P21 单定义多实例化：泛型函数按已登记的每个单态组合发射一份副本。
+emit-fn = (item json, kind str, prefix str) (text str) {
+    f = get-child-or(item, kind)
+    ident = get-str-or(f, 'ident', 'fn')
+    fname = normalize-name(ident)
+    prefix != '' -> fname = prefix - '-' - fname
+    n = 0
+    prefix == '' -> n = mono.combo-count(fname)
+    n == 0 -> text = emit-fn-one(f, fname, '', 0)
+    n > 0 -> {
+        text = ''
+        k = 0
+        (k < n) {
+            one = emit-fn-one(f, fname, mono.combo-suffix(fname, k), k)
+            k == 0 -> text = one
+            k > 0 -> {
+                text = add-line(text, '')
+                text.push-str(one)
+            }
+            k = ir.inc(k)
+        }
+    }
+}
+
+; emit-fn-one: 发射单个单态实例；suf 为名字后缀，k 为实例下标（0 = 非泛型）
+emit-fn-one = (f json, base-name str, suf str, k i64) (text str) {
+    fname = base-name
+    suf != '' -> fname.push-str(suf)
+
+    ; 发射期上下文：expr 里的调用点据此推断被调泛型函数的实例
+    mono.set-context(base-name, k)
+
+    inputs = get-child-or(f, 'inputs')
+    cnt = inputs.arr-len()
+    text = fname - ' = ('
+    numeric-params = true
+    i = 0
+    (i < cnt) {
+        pv = inputs.arr-get(i)
+        pv: {
+            ok -> {
+                typed = get-child-or(it, 'typed')
+                pname = normalize-name(param-name(typed))
+                ty-node = get-child-or(typed, 'ty')
+                pty = type-from-node(ty-node)
+                pty = mono.retype(ty-node, base-name, k, pty)
+                ! is-numeric-ty(pty) -> numeric-params = false
+                i > 0 -> text = text - ', '
+                text = text - pname - ' ' - pty
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+
+    has-output = false
+    ret-ty = 'i64'
+    out-arity = 1
+    out-params = ''
+    out-numeric = true
+    ov = f.get('output')
+    ov: {
+        ok -> {
+            has-output = true
+            out-node json = it
+            mono.node-kind(out-node) == 'tuple' -> {
+                elems = mono.expr-elems(out-node)
+                n = elems.arr-len()
+                n > 1 -> {
+                    out-arity = n
+                    i = 0
+                    (i < n) {
+                        ev = elems.arr-get(i)
+                        ev: {
+                            ok -> {
+                                e json = it
+                                ety = type-from-node(e)
+                                ety = mono.retype(e, base-name, k, ety)
+                                ! is-numeric-ty(ety) -> out-numeric = false
+                                i > 0 -> out-params = out-params - ', '
+                                out-params.push-str(expr.ret-name(i, out-arity))
+                                out-params.push-str(' ')
+                                out-params.push-str(ety)
+                            }
+
+                            -> _
+                        }
+                        i = ir.inc(i)
+                    }
+                }
+            }
+            out-arity == 1 -> {
+                ret-ty = type-from-node(out-node)
+                ret-ty = mono.retype(out-node, base-name, k, ret-ty)
+            }
+        }
+
+        -> _
+    }
+    has-output && out-arity > 1 -> text = text - ') (' - out-params - ') {\n'
+    has-output && out-arity == 1 -> text = text - ') (r ' - ret-ty - ') {\n'
+    ! has-output -> text = text - ') {\n'
+
+    use-body = false
+    has-output && numeric-params -> {
+        out-arity > 1 -> use-body = out-numeric
+        out-arity == 1 -> use-body = is-numeric-ty(ret-ty)
+    }
+    use-body -> {
+        has-assoc-where(f) -> {
+            text = add-line(text, '')
+            text = add-line(text, '    ; r2no: associated-type where constraint -> erased')
+        }
+        expr.set-out-arity(out-arity)
+        body = expr.emit-body(f, has-output)
+        n = body.arr-len()
+        j = 0
+        (j < n) {
+            bv = body.arr-get(j)
+            bv: {
+                ok -> {
+                    node json = it
+                    sv = node.str()
+                    sv: {
+                        ok -> {
+                            line str = it
+                            line == '' -> text = add-line(text, '')
+                            line != '' -> text = add-line(text, '    ' - line)
+                        }
+
+                        -> _
+                    }
+                }
+
+                -> _
+            }
+            j = ir.inc(j)
+        }
+    }
+    ! use-body -> {
+        text = add-line(text, '')
+        text = add-line(text, '    ; r2no: reference/ownership types degrade to str')
+        has-output && out-arity > 1 -> {
+            i = 0
+            (i < out-arity) {
+                text = add-line(text, '    ' - expr.ret-name(i, out-arity) - ' = 0')
+                i = ir.inc(i)
+            }
+        }
+        has-output && out-arity == 1 -> text = add-line(text, '    r = 0')
+    }
+    text = add-line(text, '}')
+}
+
+; emit-mod: P14 递归 module 降级（content 数组里的 item 发射为顶层函数）
+; 模块名作为函数名前缀；嵌套 mod 递归发射并累加前缀（outer::inner::double → outer-inner-double）。
+; parent-prefix 为空表示顶层模块；空 content / 外部 mod（semi）返回空串。
+emit-mod = (item json, kind str, parent-prefix str) (text str, count i64) {
+    text = ''
+    count = 0
+    m = get-child-or(item, kind)
+    ident = get-str-or(m, 'ident', '')
+    content = get-child-or(m, 'content')
+    cnt = content.arr-len()
+    prefix = normalize-name(ident)
+    parent-prefix != '' -> {
+        full str = ''
+        full.push-str(parent-prefix)
+        full.push-str('-')
+        full.push-str(prefix)
+        prefix = full
+    }
+    emitted = 0
+    prev-closed = false
+    i = 0
+    (i < cnt) {
+        cv = content.arr-get(i)
+        cv: {
+            ok -> {
+                ci json = it
+                ck-v = ci.obj-key(0)
+                ck-v: {
+                    ok -> {
+                        ck = it
+                        piece str = ''
+                        cls str = ''
+                        subcount i64 = 0
+                        ck == 'fn' -> {
+                            piece = emit-fn(ci, ck, prefix)
+                            cls = 'a'
+                            subcount = 1
+                        }
+                        ck == 'mod' -> {
+                            piece, subcount = emit-mod(ci, ck, prefix)
+                            subcount > 0 -> cls = 'a'
+                        }
+                        cls != '' -> {
+                            out, added = append-piece(text, piece, emitted, prev-closed)
+                            text = out
+                            emitted = ir.inc(emitted)
+                            prev-closed = true
+                            count = add-i64(count, subcount)
+                        }
+                    }
+
+                    -> _
+                }
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; emit-struct: 发射结构体字段骨架（P22：泛型 struct 按已登记实例各发一份）
+emit-struct = (item json, kind str) (text str) {
+    s = get-child-or(item, kind)
+    base = normalize-name(get-str-or(s, 'ident', 's'))
+    text = ''
+    n = mono.struct-count(base)
+    n == 0 -> text = emit-struct-one(s, base, '', 0)
+    n > 0 -> {
+        k = 0
+        (k < n) {
+            one = emit-struct-one(s, base, mono.struct-suffix-at(base, k), k)
+            k == 0 -> text = one
+            k > 0 -> {
+                text = add-line(text, '')
+                text.push-str(one)
+            }
+            k = ir.inc(k)
+        }
+    }
+}
+
+; emit-struct-one: 发射单个 struct 实例；suf 为实例后缀（空串 = 非泛型）
+emit-struct-one = (s json, base str, suf str, k i64) (text str) {
+    name = base
+    suf != '' -> name.push-str(suf)
+    text = name - ' {\n'
+
+    fields = get-child-or(s, 'fields')
+    named = get-child-or(fields, 'named')
+    cnt = named.arr-len()
+    i = 0
+    (i < cnt) {
+        fv = named.arr-get(i)
+        fv: {
+            ok -> {
+                fj = it
+                fname = normalize-name(get-str-or(fj, 'ident', 'field'))
+                ty-node = get-child-or(fj, 'ty')
+                ty = type-from-node(ty-node)
+                ty = mono.retype-struct(ty-node, base, k, ty)
+                text = add-line(text, '    ' - fname - ' ' - ty)
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+    text = add-line(text, '}')
+}
+
+; emit-ph: 生成单个 C 类占位符块 + manifest 条目（同模块多输出合法）
+emit-ph = (i i64, kind str, id str, reason str, out-file str, line i64) (text str, ph json) {
+    rpath = 'items[' - i.to-str() - '].' - kind
+    snippet = 'item ' - kind
+    hint = 'manual mapping required for ' - kind
+    loc = out-file - ':' - line.to-str()
+    text = placeholder.block(id, reason, rpath, snippet, hint)
+
+    ph = json.new()
+    ph.set-str('id', id)
+    ph.set-str('kind', placeholder.kind-item())
+    ph.set-str('reason', reason)
+    ph.set-str('rast-path', rpath)
+    ph.set-str('source-snippet', snippet)
+    ph.set-str('expected-type', placeholder.expected-type())
+    ph.set-str('output-loc', loc)
+    ph.set-str('status', placeholder.status-open())
+    ph.set-str('hint', hint)
+}
+
+; emit-degraded: B 类降级分发（返回 piece 文本 + class 标记 + 额外 A 类计数）
+; class: 'a' = fn/struct/mod, 'b' = use/const/enum/inherent-impl, '' = 非降级项
+; extra-a: mod 内含多个 fn 时，除首个外的函数数（build-core 统一再加 1）
+emit-degraded = (item json, kind str, i i64) (piece str, class str, extra-a i64) {
+    piece = ''
+    class = ''
+    extra-a = 0
+    kind == 'fn' -> {
+        piece = emit-fn(item, kind, '')
+        class = 'a'
+    }
+    kind == 'struct' -> {
+        piece = emit-struct(item, kind)
+        class = 'a'
+    }
+    kind == 'mod' -> {
+        piece, n = emit-mod(item, kind, '')
+        n > 0 -> class = 'a'
+        n > 1 -> {
+
+            #{overflow=wrap}
+            extra-a = n - 1
+        }
+    }
+    kind == 'use' -> {
+        piece = rules.emit-use(item, i)
+        class = 'b'
+    }
+    kind == 'const' -> {
+        piece = rules.emit-const(item)
+        class = 'b'
+    }
+    kind == 'enum' -> {
+        piece = rules.emit-enum(item)
+        class = 'b'
+    }
+    kind == 'trait' -> {
+        piece = rules.emit-trait-def(item, i)
+        class = 'b'
+    }
+}
+
+; build-core: 一次遍历产出源码、manifest 条目、source 名与 A/B/C 计数
+; 同模块内多输出合法；跨模块只暴露单输出 build / bundle。
+build-core = (path str, out-file str) (text str, phs json, source str, ca i64, cb i64, cc i64) {
+    text = ''
+    phs = json.new()
+    source = 'input.rs'
+    ca = 0
+    cb = 0
+    cc = 0
+    bytes = fs.read-file(path)
+    bytes.len() > 0 -> {
+        s = bytes.to-str()
+        s: {
+            ok -> {
+                rootj = json.parse(it)
+                rootj: {
+                    ok -> {
+                        root = it
+                        source = get-str-or(root, '_source', 'input.rs')
+                        items = get-child-or(root, 'items')
+                        mono.analyze(items)
+                        text = HEADER
+                        line = 2
+                        seq = 0
+                        emitted = 0
+                        prev-closed = false
+                        cnt = items.arr-len()
+                        i = 0
+                        (i < cnt) {
+                            iv = items.arr-get(i)
+                            iv: {
+                                ok -> {
+                                    item = it
+                                    kv = item.obj-key(0)
+                                    kv: {
+                                        ok -> {
+                                            kind = it
+                                            piece, cls, extra-a = emit-degraded(item, kind, i)
+                                            cls != '' -> {
+                                                out, added = append-piece(text, piece, emitted, prev-closed)
+                                                text = out
+                                                line = add-i64(line, add-i64(line-count(piece), added))
+                                                emitted = ir.inc(emitted)
+                                                prev-closed = true
+                                                cls == 'a' -> ca = add-i64(ca, add-i64(1, extra-a))
+                                                cls == 'b' -> cb = ir.inc(cb)
+                                            }
+                                            cls == '' -> {
+                                                is-trait = false
+                                                kind == 'impl' -> is-trait = rules.has-trait-key(get-child-or(item, 'impl'))
+                                                is-trait -> {
+                                                    tpiece = rules.emit-trait-impl(item)
+                                                    tpiece != '' -> {
+                                                        out, added = append-piece(text, tpiece, emitted, prev-closed)
+                                                        text = out
+                                                        line = add-i64(line, add-i64(line-count(tpiece), added))
+                                                        emitted = ir.inc(emitted)
+                                                        prev-closed = true
+                                                        cb = ir.inc(cb)
+                                                    }
+                                                    tpiece == '' -> {
+                                                        seq = ir.inc(seq)
+                                                        id = placeholder.seq-id(seq)
+                                                        sep = 0
+                                                        emitted > 0 -> sep = 1
+                                                        blk, ph = emit-ph(i, kind, id, 'trait', out-file, add-i64(line, sep))
+                                                        out, added = append-piece(text, blk, emitted, prev-closed)
+                                                        text = out
+                                                        line = add-i64(line, add-i64(line-count(blk), added))
+                                                        emitted = ir.inc(emitted)
+                                                        prev-closed = false
+                                                        phs.arr-push(ph)
+                                                        cc = ir.inc(cc)
+                                                    }
+                                                }
+                                                ! is-trait -> {
+                                                    ipiece = ''
+                                                    kind == 'impl' -> ipiece = rules.emit-impl-inherent(item)
+                                                    ipiece != '' -> {
+                                                        out, added = append-piece(text, ipiece, emitted, prev-closed)
+                                                        text = out
+                                                        line = add-i64(line, add-i64(line-count(ipiece), added))
+                                                        emitted = ir.inc(emitted)
+                                                        prev-closed = true
+                                                        cb = ir.inc(cb)
+                                                    }
+                                                    ipiece == '' -> {
+                                                        seq = ir.inc(seq)
+                                                        id = placeholder.seq-id(seq)
+                                                        reason = placeholder.reason-for-kind(kind)
+                                                        sep = 0
+                                                        emitted > 0 -> sep = 1
+                                                        blk, ph = emit-ph(i, kind, id, reason, out-file, add-i64(line, sep))
+                                                        out, added = append-piece(text, blk, emitted, prev-closed)
+                                                        text = out
+                                                        line = add-i64(line, add-i64(line-count(blk), added))
+                                                        emitted = ir.inc(emitted)
+                                                        prev-closed = false
+                                                        phs.arr-push(ph)
+                                                        cc = ir.inc(cc)
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        -> {
+                                            text = add-line(text, '; r2no: skipped item unknown')
+                                            line = ir.inc(line)
+                                            emitted = ir.inc(emitted)
+                                            prev-closed = false
+                                        }
+                                    }
+                                }
+
+                                -> _
+                            }
+                            i = ir.inc(i)
+                        }
+                    }
+
+                    -> text = ''
+                }
+            }
+
+            -> text = ''
+        }
+    }
+}
+
+; build: RAST.json → Nolang 源码文本（P2 契约保持不变）
+build = (path str) (text str) {
+    text, _, _, _, _, _ = build-core(path, '')
+}
+
+; bundle: 一次解析产出源码 + manifest.noml 文本 + A/B/C 计数
+bundle = (path str, out-file str) (b json) {
+    text, phs, source, ca, cb, cc = build-core(path, out-file)
+    b = json.new()
+    b.set-str('text', text)
+    b.set-str('manifest', placeholder.manifest-text(source, rast.SCHEMA-VERSION, phs))
+    b.set-i64('placeholders', phs.arr-len())
+    b.set-i64('class-a', ca)
+    b.set-i64('class-b', cb)
+    b.set-i64('class-c', cc)
+}

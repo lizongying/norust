@@ -1,0 +1,71 @@
+; rust2no P28 output
+; r2no: use rand -> module path unresolved (P5 symbol table)
+r2no-use-0 = () {
+}
+
+; r2no: const ADJECTIVES -> getter, macro initializer dropped
+adjectives = () (r str) {
+    r = ''
+}
+
+; r2no: const NOUNS -> getter, macro initializer dropped
+nouns = () (r str) {
+    r = ''
+}
+
+; r2no: enum Name -> unit constants
+name-plain = () (r i64) {
+    r = 0
+}
+
+name-numbered = () (r i64) {
+    r = 1
+}
+
+; r2no: trait impl default for name -> methods (trait dispatch dropped)
+name-default = () (r i64) {
+    r = name-plain()
+}
+
+generator {
+    adjectives str
+    nouns str
+    naming str
+    rng str
+}
+
+; r2no: inherent impl generator -> method skeletons, ownership/lifetime degraded
+generator-new = (adjectives str, nouns str, naming str) (r str) {
+    r = ''
+}
+
+generator-with-naming = (naming str) (r str) {
+    r = ''
+}
+
+; ==== R2NO-TODO id=ITEM-0001 reason=trait kind=item expected=unit
+; rast-path: items[7].impl
+; source: item impl
+; hint: manual mapping required for impl
+r2no-todo-0001 = () {
+    ...
+}
+
+; ==== END R2NO-TODO ITEM-0001 ====
+...
+
+; ==== R2NO-TODO id=ITEM-0002 reason=trait kind=item expected=unit
+; rast-path: items[8].impl
+; source: item impl
+; hint: manual mapping required for impl
+r2no-todo-0002 = () {
+    ...
+}
+
+; ==== END R2NO-TODO ITEM-0002 ====
+...
+rand-num = (rng str) (r i64) {
+
+    ; r2no: reference/ownership types degrade to str
+    r = 0
+}

@@ -1,0 +1,90 @@
+; assert.no — 包内精简断言模块
+; 函数名用 kebab-case，符合 no vet --strict 命名规则；
+; 跨模块调用依赖 lib.no 的裸导出 + 调用方整模块导入（# norust/tests/assert）。
+; 工作区在编译器仓库外，# test/runner 不可用，故自带精简断言。
+COUNT-PASSED = 0
+COUNT-FAILED = 0
+
+assert-eq = (a i64, b i64, msg str) {
+    {
+        a != b -> {
+
+            #{overflow=wrap}
+            COUNT-FAILED = COUNT-FAILED + 1
+            print('FAIL: assert-eq -', msg, ' got=', a, ' want=', b)
+        }
+
+        -> {
+
+            #{overflow=wrap}
+            COUNT-PASSED = COUNT-PASSED + 1
+        }
+    }
+}
+
+assert-gt = (a i64, b i64, msg str) {
+    {
+        a <= b -> {
+
+            #{overflow=wrap}
+            COUNT-FAILED = COUNT-FAILED + 1
+            print('FAIL: assert-gt -', msg, ' got=', a, ' must>', b)
+        }
+
+        -> {
+
+            #{overflow=wrap}
+            COUNT-PASSED = COUNT-PASSED + 1
+        }
+    }
+}
+
+assert-true = (val bool, msg str) {
+    {
+        ! val -> {
+
+            #{overflow=wrap}
+            COUNT-FAILED = COUNT-FAILED + 1
+            print('FAIL: assert-true -', msg)
+        }
+
+        -> {
+
+            #{overflow=wrap}
+            COUNT-PASSED = COUNT-PASSED + 1
+        }
+    }
+}
+
+assert-str-eq = (a str, b str, msg str) {
+    n = a.len-bytes()
+    {
+        n != b.len-bytes() || a.eq(b, n) == false -> {
+
+            #{overflow=wrap}
+            COUNT-FAILED = COUNT-FAILED + 1
+            print('FAIL: assert-str-eq -', msg, ' got=[', a, '] want=[', b, ']')
+        }
+
+        -> {
+
+            #{overflow=wrap}
+            COUNT-PASSED = COUNT-PASSED + 1
+        }
+    }
+}
+
+failed-count = () (n i64) {
+    n = COUNT-FAILED
+}
+
+summary = () {
+    print('--- Test Summary ---')
+    print('passed:', COUNT-PASSED)
+    print('failed:', COUNT-FAILED)
+    {
+        COUNT-FAILED == 0 -> print('ALL TESTS PASSED')
+
+        -> print('SOME TESTS FAILED')
+    }
+}

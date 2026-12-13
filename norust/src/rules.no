@@ -1,0 +1,858 @@
+; rules.no — B 类降级规则（P4）
+;
+; 把可部分映射的 RAST item 降级为合法 Nolang 骨架，丢失的语义用 `; r2no:`
+; 注释显式记录（不静默丢弃）：
+;   use            → 注释 + 空函数（模块路径待 P5 符号表解析）
+;   const          → getter 函数 + 默认 str（宏初始值不可映射）
+;   enum(unit)     → 每个 variant 一个 i64 getter
+;   impl(inherent) → 简单数值方法降级为真实 struct 方法（P15；receiver/lifetime
+;                  降级为隐式 self），复杂签名/方法体有未映射节点时退回骨架
+;
+; trait impl 不在本模块处理，由 emit.no 保留 C 类 R2NO-TODO 占位符。
+; 所有函数为单输出（跨模块多输出实测返回 0 值，见方案 §15.4）。
+
+# std/json
+# norust/src/ir
+# norust/src/expr
+# norust/src/mono
+
+; get-str-or: 安全读字符串字段
+get-str-or = (node json, key str, fallback str) (v str) {
+    v = fallback
+    got = node.get-str(key)
+    got: {
+        ok -> v = it
+
+        -> _
+    }
+}
+
+; get-child-or: 安全读子 json，缺失返回 null json
+get-child-or = (node json, key str) (v json) {
+    v = json.new()
+    got = node.get(key)
+    got: {
+        ok -> v = it
+
+        -> _
+    }
+}
+
+; normalize-name: Rust ident → Nolang 名称
+normalize-name = (s str) (out str) {
+    lower = s.to-lower()
+    out = lower.replace-str('_', '-')
+}
+
+; add-line: 追加一行
+add-line = (text str, line str) (out str) {
+    out = text - line - '\n'
+}
+
+; has-trait-key: impl 是否 trait impl（syn-serde 中 trait impl 带 trait 键，
+; inherent impl 无此键；用键名判断，不依赖 null 的高层 API 行为）
+has-trait-key = (imp json) (yes bool) {
+    yes = false
+    n = imp.obj-len()
+    i = 0
+    (i < n) {
+        kv = imp.obj-key(i)
+        kv: {
+            ok -> {
+                k = it
+                k == 'trait' -> yes = true
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; has-key: json 对象是否含指定键
+has-key = (node json, key str) (yes bool) {
+    yes = false
+    n = node.obj-len()
+    i = 0
+    (i < n) {
+        kv = node.obj-key(i)
+        kv: {
+            ok -> {
+                k = it
+                k == key -> yes = true
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; method-type: 方法参数/返回类型 → 可降级的数值类型；其他类型返回空串
+method-type = (node json) (t str) {
+    t = ''
+    kv = node.obj-key(0)
+    kv: {
+        ok -> {
+            kind = it
+            kind == 'path' -> {
+                p = get-child-or(node, 'path')
+                segs = get-child-or(p, 'segments')
+                first = segs.arr-get(0)
+                first: {
+                    ok -> {
+                        seg json = it
+                        ident = get-str-or(seg, 'ident', '')
+                        ident == 'i64' || ident == 'i32' || ident == 'i16' || ident == 'i8' || ident == 'isize' -> t = 'i64'
+                        ident == 'u64' || ident == 'u32' || ident == 'u16' || ident == 'u8' || ident == 'usize' -> t = 'i64'
+                        ident == 'f64' || ident == 'f32' -> t = 'f64'
+                    }
+
+                    -> _
+                }
+            }
+        }
+
+        -> _
+    }
+}
+
+; method-output: fn 的 output；JSON null 表示 unit（无命名返回）。
+; 实测 json.get 取回的 null 子树 is-null() 不可靠，clone 后是 0 键对象，
+; 因此同时要求 obj-len() > 0 才视为有类型节点。
+method-output = (f json) (t str, has bool) {
+    t = ''
+    has = false
+    ov = f.get('output')
+    ov: {
+        ok -> {
+            o json = it
+            ! o.is-null() && o.obj-len() > 0 -> {
+                t = method-type(o)
+                has = t != ''
+            }
+        }
+
+        -> _
+    }
+}
+
+; method-receiver: receiver 是否为引用、是否 &mut self
+method-receiver = (input json) (is-ref bool, is-mut bool) {
+    is-ref = false
+    is-mut = false
+    r = get-child-or(input, 'receiver')
+    rv = r.get-bool('ref')
+    rv: {
+        ok -> is-ref = it
+
+        -> _
+    }
+    mv = r.get-bool('mut')
+    mv: {
+        ok -> is-mut = it
+
+        -> _
+    }
+}
+
+; body-supported: 降级后的函数体不含显式占位才视为完整映射
+body-supported = (lines json) (supported bool) {
+    supported = true
+    n = lines.arr-len()
+    i = 0
+    (i < n) {
+        lv = lines.arr-get(i)
+        lv: {
+            ok -> {
+                l json = it
+                sv = l.str()
+                sv: {
+                    ok -> {
+                        s str = it
+                        s.starts-with('; r2no:') -> supported = false
+                        s == '...' -> supported = false
+                    }
+
+                    -> supported = false
+                }
+            }
+
+            -> supported = false
+        }
+        i = ir.inc(i)
+    }
+}
+
+; ty-ident: 类型节点 path 的首段 ident（非 path 返回空串）
+ty-ident = (node json) (ident str) {
+    ident = ''
+    kv = node.obj-key(0)
+    kv: {
+        ok -> {
+            kind = it
+            kind == 'path' -> {
+                segs = get-child-or(get-child-or(node, 'path'), 'segments')
+                sv = segs.arr-get(0)
+                sv: {
+                    ok -> {
+                        s0 json = it
+                        ident = get-str-or(s0, 'ident', '')
+                    }
+
+                    err -> ident = ''
+
+                    nil -> ident = ''
+                }
+            }
+        }
+
+        err -> ident = ''
+
+        nil -> ident = ''
+    }
+}
+
+; ty-ok: impl 签名里的类型节点是否可降级（标量 / Self / 自身 struct / 类型参数）
+ty-ok = (node json, self-name str) (ok bool) {
+    ok = false
+    method-type(node) != '' -> ok = true
+    ident = ty-ident(node)
+    ident == 'Self' -> ok = true
+    normalize-name(ident) == self-name -> ok = true
+    mono.struct-index-of(self-name, ident) != mono.struct-tp-count(self-name) -> ok = true
+}
+
+; recv-ok: receiver 是否为 &self / &mut self（Self 或自身 struct 名）
+recv-ok = (input json, self-name str) (ok bool) {
+    ok = false
+    is-ref, is-mut = method-receiver(input)
+    is-ref -> {
+        rty = get-child-or(get-child-or(input, 'receiver'), 'ty')
+        elem = get-child-or(get-child-or(rty, 'reference'), 'elem')
+        segs = get-child-or(get-child-or(elem, 'path'), 'segments')
+        sv = segs.arr-get(0)
+        sv: {
+            ok -> {
+                s0 json = it
+                rident = get-str-or(s0, 'ident', '')
+                rident == 'Self' || normalize-name(rident) == self-name -> ok = true
+            }
+
+            -> _
+        }
+    }
+}
+
+; method-output-node: fn 的输出类型节点（空对象表示 unit / 无命名返回）
+method-output-node = (f json) (node json, has bool) {
+    node = json.new()
+    has = false
+    ov = f.get('output')
+    ov: {
+        ok -> {
+            o json = it
+            ! o.is-null() && o.obj-len() > 0 -> {
+                node = o
+                has = true
+            }
+        }
+
+        -> _
+    }
+}
+
+; type-from-method-node: 方法签名类型 → Nolang 类型（Self/T/泛型 struct 按实例替换）
+type-from-method-node = (node json, base-name str, k i64) (t str) {
+    t = method-type(node)
+    t == '' -> t = 'str'
+    t = mono.retype-struct(node, base-name, k, t)
+    t == 'str' -> {
+        cand = normalize-name(ty-ident(node))
+        mono.struct-tp-count(cand) > 0 -> t = cand
+    }
+}
+
+; impl-methods-ok: inherent impl 是否满足完整方法降级契约
+; 允许 generics（P22：泛型 struct 的 impl）与关联函数（首参不是 receiver）。
+impl-methods-ok = (imp json, self-name str) (ok bool) {
+    ok = true
+    items = get-child-or(imp, 'items')
+    cnt = items.arr-len()
+    cnt < 1 -> ok = false
+    i = 0
+    (i < cnt) {
+        iv = items.arr-get(i)
+        iv: {
+            ok -> {
+                entry json = it
+                kk = entry.obj-key(0)
+                kind = ''
+                kk: {
+                    ok -> kind = it
+
+                    -> _
+                }
+                kind != 'fn' -> ok = false
+                kind == 'fn' -> {
+                    f = get-child-or(entry, 'fn')
+                    inputs = get-child-or(f, 'inputs')
+                    icnt = inputs.arr-len()
+                    has-recv = false
+                    icnt > 0 -> {
+                        fv = inputs.arr-get(0)
+                        fv: {
+                            ok -> {
+                                first json = it
+                                has-recv = get-child-or(first, 'receiver').obj-len() > 0
+                                has-recv -> {
+                                    recv-ok(first, self-name) -> {
+                                        ...
+                                    }
+                                    ! recv-ok(first, self-name) -> ok = false
+                                }
+                            }
+
+                            -> ok = false
+                        }
+                    }
+                    start = 0
+                    has-recv -> start = 1
+                    j = start
+                    (j < icnt) {
+                        pv = inputs.arr-get(j)
+                        pv: {
+                            ok -> {
+                                p json = it
+                                typed = get-child-or(p, 'typed')
+                                idn = get-child-or(get-child-or(typed, 'pat'), 'ident')
+                                pname = get-str-or(idn, 'ident', '')
+                                pname == '' -> ok = false
+                                ! ty-ok(get-child-or(typed, 'ty'), self-name) -> ok = false
+                            }
+
+                            -> ok = false
+                        }
+                        j = ir.inc(j)
+                    }
+                    out-node, has-out = method-output-node(f)
+                    has-out && ! ty-ok(out-node, self-name) -> ok = false
+                    body = expr.emit-body(f, has-out)
+                    ! body-supported(body) -> ok = false
+                }
+            }
+
+            -> ok = false
+        }
+        i = ir.inc(i)
+    }
+}
+
+; emit-impl-methods: inherent impl → 真实 Nolang struct 方法（P22 支持泛型 struct 多实例）
+; &mut self 加 `(self)` 结果位；同时有返回值时用 fmt 稳态顺序 `(self, r T)`。
+; 关联函数（无 receiver）发成 `inst.method = (args) (r T)`。
+emit-impl-methods = (imp json, base-name str, suf str, k i64) (text str) {
+    inst = base-name
+    suf != '' -> inst.push-str(suf)
+    text = ''
+    k == 0 -> text = '; r2no: inherent impl ' - base-name - ' -> methods (ownership/lifetime degraded)\n'
+    items = get-child-or(imp, 'items')
+    cnt = items.arr-len()
+    i = 0
+    (i < cnt) {
+        iv = items.arr-get(i)
+        iv: {
+            ok -> {
+                entry json = it
+                f = get-child-or(entry, 'fn')
+                fname = normalize-name(get-str-or(f, 'ident', 'method'))
+                inputs = get-child-or(f, 'inputs')
+                icnt = inputs.arr-len()
+                has-recv = false
+                recv-mut = false
+                icnt > 0 -> {
+                    f0 = inputs.arr-get(0)
+                    f0: {
+                        ok -> {
+                            first-in json = it
+                            has-recv = get-child-or(first-in, 'receiver').obj-len() > 0
+                            has-recv -> {
+                                r0, m0 = method-receiver(first-in)
+                                recv-mut = m0
+                            }
+                        }
+
+                        -> _
+                    }
+                }
+                out-node, has-out = method-output-node(f)
+                out-t = 'i64'
+                has-out -> out-t = type-from-method-node(out-node, base-name, k)
+                i > 0 -> text = add-line(text, '')
+                text = text - inst - '.' - fname - ' = ('
+                start = 0
+                has-recv -> start = 1
+                j = start
+                (j < icnt) {
+                    pv = inputs.arr-get(j)
+                    pv: {
+                        ok -> {
+                            p json = it
+                            typed = get-child-or(p, 'typed')
+                            idn = get-child-or(get-child-or(typed, 'pat'), 'ident')
+                            pt = type-from-method-node(get-child-or(typed, 'ty'), base-name, k)
+                            j > start -> text = text - ', '
+                            text = text - normalize-name(get-str-or(idn, 'ident', 'arg')) - ' ' - pt
+                        }
+
+                        -> _
+                    }
+                    j = ir.inc(j)
+                }
+                has-out && recv-mut -> text = text - ') (self, r ' - out-t - ') {\n'
+                has-out && ! recv-mut -> text = text - ') (r ' - out-t - ') {\n'
+                ! has-out && recv-mut -> text = text - ') (self) {\n'
+                ! has-out && ! recv-mut -> text = text - ') {\n'
+                mono.set-method-context(base-name, k, fname)
+                body = expr.emit-body(f, has-out)
+                bn = body.arr-len()
+                bi = 0
+                (bi < bn) {
+                    bv = body.arr-get(bi)
+                    bv: {
+                        ok -> {
+                            b json = it
+                            line-v = b.str()
+                            line-v: {
+                                ok -> {
+                                    line str = it
+                                    line == '' -> text = add-line(text, '')
+                                    line != '' -> text = add-line(text, '    ' - line)
+                                }
+
+                                -> _
+                            }
+                        }
+
+                        -> _
+                    }
+                    bi = ir.inc(bi)
+                }
+                text = add-line(text, '}')
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; use-root: 取 use tree 的根路径 ident
+use-root = (item json) (s str) {
+    u = get-child-or(item, 'use')
+    tree = get-child-or(u, 'tree')
+    path = get-child-or(tree, 'path')
+    s = get-str-or(path, 'ident', 'crate')
+}
+
+; emit-use: use → 注释 + 空函数
+emit-use = (item json, index i64) (text str) {
+    root = use-root(item)
+    text = '; r2no: use ' - root - ' -> module path unresolved (P5 symbol table)\n'
+    text = text - 'r2no-use-' - index.to-str() - ' = () {\n'
+    text = add-line(text, '}')
+}
+
+; emit-const: const → getter 函数（默认 str；宏初始值不可映射）
+emit-const = (item json) (text str) {
+    c = get-child-or(item, 'const')
+    ident = get-str-or(c, 'ident', 'const')
+    fname = normalize-name(ident)
+    text = '; r2no: const ' - ident - ' -> getter, macro initializer dropped\n'
+    text = text - fname - ' = () (r str) {\n'
+    text = add-line(text, '    r = \'\'')
+    text = add-line(text, '}')
+}
+
+; emit-enum: unit variant → i64 getter（payload variant 留 TODO 注释）
+emit-enum = (item json) (text str) {
+    e = get-child-or(item, 'enum')
+    ident = get-str-or(e, 'ident', 'enum')
+    base = normalize-name(ident)
+    text = '; r2no: enum ' - ident - ' -> unit constants\n'
+    variants = get-child-or(e, 'variants')
+    cnt = variants.arr-len()
+    i = 0
+    (i < cnt) {
+        vv = variants.arr-get(i)
+        vv: {
+            ok -> {
+                v = it
+                vid = get-str-or(v, 'ident', 'variant')
+                fields = get-str-or(v, 'fields', 'unit')
+                vname = base - '-' - normalize-name(vid)
+                i > 0 -> text = add-line(text, '')
+                fields == 'unit' -> {
+                    text = text - vname - ' = () (r i64) {\n'
+                    text = add-line(text, '    r = ' - i.to-str())
+                    text = add-line(text, '}')
+                }
+                fields != 'unit' -> {
+                    text = add-line(text, '; r2no: variant ' - vid - ' payload not mapped')
+                    text = text - vname - ' = () (r i64) {\n'
+                    text = add-line(text, '    r = ' - i.to-str())
+                    text = add-line(text, '}')
+                }
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; impl-self-name: impl 的 self_ty 类型名（path.segments[0].ident）
+impl-self-name = (imp json) (name str) {
+    sty = get-child-or(imp, 'self_ty')
+    p = get-child-or(sty, 'path')
+    segs = get-child-or(p, 'segments')
+    first = segs.arr-get(0)
+    name = first: {
+        ok -> get-str-or(it, 'ident', 'self')
+
+        -> 'self'
+    }
+}
+
+; emit-impl-skeleton: 旧 B 类骨架（复杂签名/ generics / 方法体含未映射节点时回退）
+emit-impl-skeleton = (item json) (text str) {
+    imp = get-child-or(item, 'impl')
+    self-name = normalize-name(impl-self-name(imp))
+    text = '; r2no: inherent impl ' - self-name - ' -> method skeletons, ownership/lifetime degraded\n'
+    items = get-child-or(imp, 'items')
+    cnt = items.arr-len()
+    i = 0
+    (i < cnt) {
+        mv = items.arr-get(i)
+        mv: {
+            ok -> {
+                entry = it
+                mkind = ''
+                kv = entry.obj-key(0)
+                kv: {
+                    ok -> mkind = it
+
+                    -> _
+                }
+                mkind == 'fn' -> {
+                    f = get-child-or(entry, 'fn')
+                    fid = get-str-or(f, 'ident', 'method')
+                    fname = self-name - '-' - normalize-name(fid)
+                    inputs = get-child-or(f, 'inputs')
+                    argc = inputs.arr-len()
+                    i > 0 -> text = add-line(text, '')
+                    text = text - fname - ' = ('
+                    j = 0
+                    (j < argc) {
+                        pv = inputs.arr-get(j)
+                        pv: {
+                            ok -> {
+                                typed = get-child-or(it, 'typed')
+                                pat = get-child-or(typed, 'pat')
+                                ident = get-child-or(pat, 'ident')
+                                pname = get-str-or(ident, 'ident', 'arg')
+                                j > 0 -> text = text - ', '
+                                text = text - normalize-name(pname) - ' str'
+                            }
+
+                            -> _
+                        }
+                        j = ir.inc(j)
+                    }
+                    text = text - ') (r str) {\n'
+                    text = add-line(text, '    r = \'\'')
+                    text = add-line(text, '}')
+                }
+                mkind != 'fn' -> text = add-line(text, '; r2no: impl member ' - mkind - ' skipped')
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; emit-impl-inherent: 简单 inherent impl 直接降级为真实方法，否则保留旧骨架
+; P22：泛型 struct 按已登记实例各发一份方法组。
+emit-impl-inherent = (item json) (text str) {
+    imp = get-child-or(item, 'impl')
+    self-name = normalize-name(impl-self-name(imp))
+    full = impl-methods-ok(imp, self-name)
+    full -> {
+        n = mono.struct-count(self-name)
+        n == 0 -> text = emit-impl-methods(imp, self-name, '', 0)
+        n > 0 -> {
+            text = ''
+            k = 0
+            (k < n) {
+                one = emit-impl-methods(imp, self-name, mono.struct-suffix-at(self-name, k), k)
+                k == 0 -> text = one
+                k > 0 -> {
+                    text = add-line(text, '')
+                    text.push-str(one)
+                }
+                k = ir.inc(k)
+            }
+        }
+    }
+    ! full -> text = emit-impl-skeleton(item)
+}
+
+; trait-name: trait impl 的 trait 名（`trait: [bool, {segments:[...]}]`）
+trait-name = (imp json) (name str) {
+    name = ''
+    t = get-child-or(imp, 'trait')
+    pv = t.arr-get(1)
+    pv: {
+        ok -> {
+            p json = it
+            segs = get-child-or(p, 'segments')
+            seg0 = segs.arr-get(0)
+            seg0: {
+                ok -> {
+                    s0 json = it
+                    name = get-str-or(s0, 'ident', '')
+                }
+
+                -> _
+            }
+        }
+
+        -> _
+    }
+}
+
+; is-self-output: fn 的 output 是否为 Self（Self → i64 降级）
+is-self-output = (f json) (yes bool) {
+    yes = false
+    o = get-child-or(f, 'output')
+    p = get-child-or(o, 'path')
+    segs = get-child-or(p, 'segments')
+    seg0 = segs.arr-get(0)
+    seg0: {
+        ok -> {
+            s0 json = it
+            get-str-or(s0, 'ident', '') == 'Self' -> yes = true
+        }
+
+        -> _
+    }
+}
+
+; trait-output: trait 方法返回类型；Self 映射为 i64
+trait-output = (f json) (t str, has bool) {
+    t, has = method-output(f)
+    ! has -> {
+        is-self-output(f) -> {
+            t = 'i64'
+            has = true
+        }
+    }
+}
+
+; trait-impl-ok: trait impl 是否满足完整降级契约
+; 无 generics、trait 单段、成员全为 fn、receiver 为 &self/&mut self 或静态、
+; 其余参数为数值、返回为数值/Self/unit、方法体无占位符。
+trait-impl-ok = (imp json) (ok bool) {
+    ok = true
+    has-key(imp, 'generics') -> ok = false
+    tname = trait-name(imp)
+    tname == '' -> ok = false
+    items = get-child-or(imp, 'items')
+    cnt = items.arr-len()
+    cnt < 1 -> ok = false
+    i = 0
+    (i < cnt) {
+        iv = items.arr-get(i)
+        iv: {
+            ok -> {
+                entry json = it
+                kk = entry.obj-key(0)
+                kind = ''
+                kk: {
+                    ok -> kind = it
+
+                    -> _
+                }
+
+                ; 关联类型赋值（type Output = i64）在 Nolang 无对应，记录为 erased 后可跳过。
+                kind != 'fn' && kind != 'type' -> ok = false
+                kind == 'fn' -> {
+                    f = get-child-or(entry, 'fn')
+                    inputs = get-child-or(f, 'inputs')
+                    icnt = inputs.arr-len()
+                    start i64 = 0
+                    icnt > 0 -> {
+                        fv = inputs.arr-get(0)
+                        fv: {
+                            ok -> {
+                                first json = it
+                                is-ref, m0 = method-receiver(first)
+                                ! is-ref -> ok = false
+                                start = 1
+                            }
+
+                            -> ok = false
+                        }
+                    }
+                    j = start
+                    (j < icnt) {
+                        pv = inputs.arr-get(j)
+                        pv: {
+                            ok -> {
+                                p json = it
+                                typed = get-child-or(p, 'typed')
+                                pt = method-type(get-child-or(typed, 'ty'))
+                                pt == '' -> ok = false
+                            }
+
+                            -> ok = false
+                        }
+                        j = ir.inc(j)
+                    }
+                    out-t, has-out = trait-output(f)
+                    has-out && out-t == '' -> ok = false
+                    body = expr.emit-body(f, has-out)
+                    ! body-supported(body) -> ok = false
+                }
+            }
+
+            -> ok = false
+        }
+        i = ir.inc(i)
+    }
+}
+
+; emit-trait-methods: trait impl → 关联函数/方法（trait 分派与 lifetime 显式降级为注释）
+emit-trait-methods = (imp json, self-name str) (text str) {
+    tname = normalize-name(trait-name(imp))
+    text = '; r2no: trait impl ' - tname - ' for ' - self-name - ' -> methods (trait dispatch dropped)\n'
+    items = get-child-or(imp, 'items')
+    cnt = items.arr-len()
+    i = 0
+    (i < cnt) {
+        iv = items.arr-get(i)
+        iv: {
+            ok -> {
+                entry json = it
+                ek2 = entry.obj-key(0)
+                is-type = false
+                ek2: {
+                    ok -> it == 'type' -> is-type = true
+
+                    -> _
+                }
+                is-type -> {
+                    ty-name = get-str-or(get-child-or(entry, 'type'), 'ident', 'Output')
+                    i > 0 -> text = add-line(text, '')
+                    text = add-line(text, '; r2no: associated type ' - ty-name - ' -> erased')
+                }
+                ! is-type -> {
+                    f = get-child-or(entry, 'fn')
+                    fname = normalize-name(get-str-or(f, 'ident', 'method'))
+                    inputs = get-child-or(f, 'inputs')
+                    icnt = inputs.arr-len()
+                    start i64 = 0
+                    recv-mut = false
+                    icnt > 0 -> {
+                        fv = inputs.arr-get(0)
+                        fv: {
+                            ok -> {
+                                first json = it
+                                r0, m0 = method-receiver(first)
+                                recv-mut = m0
+                                start = 1
+                            }
+
+                            -> _
+                        }
+                    }
+                    out-t, has-out = trait-output(f)
+                    i > 0 -> text = add-line(text, '')
+                    start > 0 -> text = text - self-name - '.' - fname - ' = ('
+                    start == 0 -> text = text - self-name - '-' - fname - ' = ('
+                    j = start
+                    (j < icnt) {
+                        pv = inputs.arr-get(j)
+                        pv: {
+                            ok -> {
+                                p json = it
+                                typed = get-child-or(p, 'typed')
+                                pat = get-child-or(typed, 'pat')
+                                ident = get-child-or(pat, 'ident')
+                                j > start -> text = text - ', '
+                                text = text - normalize-name(get-str-or(ident, 'ident', 'arg')) - ' ' - method-type(get-child-or(typed, 'ty'))
+                            }
+
+                            -> _
+                        }
+                        j = ir.inc(j)
+                    }
+                    has-out && recv-mut && start > 0 -> text = text - ') (self, r ' - out-t - ') {\n'
+                    has-out && ! recv-mut && start > 0 -> text = text - ') (r ' - out-t - ') {\n'
+                    has-out && start == 0 -> text = text - ') (r ' - out-t - ') {\n'
+                    ! has-out && recv-mut && start > 0 -> text = text - ') (self) {\n'
+                    ! has-out -> text = text - ') {\n'
+                    body = expr.emit-body(f, has-out)
+                    bn = body.arr-len()
+                    k = 0
+                    (k < bn) {
+                        bv = body.arr-get(k)
+                        bv: {
+                            ok -> {
+                                b json = it
+                                line-v = b.str()
+                                line-v: {
+                                    ok -> {
+                                        line str = it
+                                        line == '' -> text = add-line(text, '')
+                                        line != '' -> text = add-line(text, '    ' - line)
+                                    }
+
+                                    -> _
+                                }
+                            }
+
+                            -> _
+                        }
+                        k = ir.inc(k)
+                    }
+                    text = add-line(text, '}')
+                }
+            }
+
+            -> _
+        }
+        i = ir.inc(i)
+    }
+}
+
+; emit-trait-impl: 简单 trait impl 直接降级，否则空串（由 emit.no 保留占位符）
+emit-trait-impl = (item json) (text str) {
+    text = ''
+    imp = get-child-or(item, 'impl')
+    ! trait-impl-ok(imp) -> {
+        return
+    }
+    self-name = normalize-name(impl-self-name(imp))
+    text = emit-trait-methods(imp, self-name)
+}
+
+; emit-trait-def: trait 定义 → 接口骨架（方法签名丢失，保留显式注释）
+emit-trait-def = (item json, index i64) (text str) {
+    t = get-child-or(item, 'trait')
+    ident = normalize-name(get-str-or(t, 'ident', 'trait'))
+    text = '; r2no: trait ' - get-str-or(t, 'ident', 'trait') - ' -> interface stub (signatures degraded)\n'
+    text = text - 'r2no-trait-' - ident - '-' - index.to-str() - ' = () {\n'
+    text = add-line(text, '}')
+}

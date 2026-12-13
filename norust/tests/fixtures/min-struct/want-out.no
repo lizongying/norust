@@ -1,0 +1,7 @@
+; rust2no P28 output
+generator {
+    adjectives str
+    nouns str
+    naming str
+    rng str
+}

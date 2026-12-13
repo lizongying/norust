@@ -1,0 +1,64 @@
+; ir.no — canonical arena IR 的共享常量与构造器
+;
+; IR 节点是 json 对象 {kind, text, parent, depth}；arena 是 json 数组，
+; id 即数组下标。这样避开递归 struct / 切片输出参数的编译器限制，
+; 同时保留「arena + i64 id」的契约（见方案 §11.5）。
+
+# std/json
+
+; 数组下标约定：根节点没有父节点
+ROOT-PARENT = -1
+
+; json-pool 的 kind 常量（实测：null=0 bool=1 num=2 str=3 arr=4 obj=5）
+K-NULL = 0
+K-BOOL = 1
+K-NUM = 2
+K-STR = 3
+K-ARR = 4
+K-OBJ = 5
+
+; 整数自增：Nolang 算术返回 ?i64，统一在此解包
+inc = (x i64) (y i64) {
+
+    #{overflow=wrap}
+    t = x + 1
+    y = t: {
+        ok -> it
+
+        -> x
+    }
+}
+
+root-parent = () (v i64) {
+    v = ROOT-PARENT
+}
+
+; kind-name: json-pool kind → 稳定字符串名
+kind-name = (k i64) (s str) {
+    s = 'unknown'
+    k == K-NULL -> s = 'null'
+    k == K-BOOL -> s = 'bool'
+    k == K-NUM -> s = 'number'
+    k == K-STR -> s = 'string'
+    k == K-ARR -> s = 'array'
+    k == K-OBJ -> s = 'object'
+}
+
+; nolang-kind: canonical kind → NAST 节点名（P1 只做保守映射）
+nolang-kind = (k str) (s str) {
+    s = 'node'
+    k == 'array' -> s = 'list'
+    k == 'string' -> s = 'text'
+    k == 'number' -> s = 'integer'
+    k == 'bool' -> s = 'flag'
+    k == 'null' -> s = 'nil'
+}
+
+; make-node: 构造一个 canonical IR 节点
+make-node = (kind str, text str, parent i64, depth i64) (n json) {
+    n = json.new()
+    n.set-str('kind', kind)
+    n.set-str('text', text)
+    n.set-i64('parent', parent)
+    n.set-i64('depth', depth)
+}
