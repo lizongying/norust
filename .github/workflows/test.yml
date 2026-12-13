@@ -20,6 +20,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: ./.github/actions/setup-nolang
+        id: setup-nolang
         with:
           version: latest
           flavor: embedded
@@ -48,4 +49,8 @@ jobs:
         run: no run norust
 
       - name: Run tests
+        env:
+          # e2e 测试内部通过 shell 调用 `no vet` / `no build`，需指向本步实际安装的编译器；
+          # 否则 fallback 到源码里硬编码的本地开发路径，在 CI runner 上不存在。
+          NO_BIN: ${{ steps.setup-nolang.outputs.nolang-path }}
         run: no test norust/tests
