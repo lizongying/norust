@@ -17,6 +17,13 @@
 E2E-DIR = 'tmp/r2no-e2e'
 E2E-NO-BIN-DEFAULT = '/Users/lizongying/IdeaProjects/no/bin/no'
 
+; ensure-e2e-dir: os.mkdir 非递归，先建父目录 tmp 再建 tmp/r2no-e2e。
+; 本地 tmp/ 常已存在故此前通过；CI 全新 checkout 无 tmp/，缺此步会 write-failed/merge-failed。
+ensure-e2e-dir = () {
+    os.mkdir('tmp', 493)
+    os.mkdir(E2E-DIR, 493)
+}
+
 ; json-str: 安全读字符串字段
 json-str = (j json, key str) (s str) {
     s = ''
@@ -185,7 +192,7 @@ run-fixture-from = (fixture str, rp str) (res json) {
     res.set-str('status', 'bad-input')
     res.set-str('fixture', fixture)
 
-    os.mkdir(E2E-DIR, 493)
+    ensure-e2e-dir()
 
     analysis = rast.analyze(rp)
     status = json-str(analysis, 'status')
@@ -250,7 +257,7 @@ merged-rast-path = (fixture str) (path str) {
 ; run-mod-graph-fixture: 先把外部 mod 合并成单一 RAST，再复用同一端到端流程
 ; 合并失败返回 status=merge-failed，不静默降级。
 run-mod-graph-fixture = (fixture str) (res json) {
-    os.mkdir(E2E-DIR, 493)
+    ensure-e2e-dir()
     mp = merged-rast-path(fixture)
     m = modgraph.merge(fixture-rast(fixture), mp)
     ok-v = m.get-bool('ok')
@@ -421,7 +428,7 @@ diff-runtime = (fx str, no-calls str, rust-calls str, expected str) (ok bool) {
             ; 多级 mod fixture：driver 里 mod outer; → outer.rs（driver 同目录），
             ; outer.rs 里 mod inner; → outer/inner.rs（模块文件同名子目录）。
             fx == 'min-tree-mod' -> {
-                os.mkdir(E2E-DIR, 493)
+                ensure-e2e-dir()
                 outer-dir = E2E-DIR - '/outer'
                 os.mkdir(outer-dir, 493)
                 ob = fs.read-file('norust/tests/fixtures/min-tree-mod/outer.rs')
