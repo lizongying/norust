@@ -48,12 +48,15 @@ res-str = (j json, key str) (s str) {
     }
 }
 
-; no-bin: 允许 NO_BIN 覆盖本地编译器路径
+; no-bin: 允许 NO_BIN 覆盖本地编译器路径（空串忽略）
 no-bin = () (p str) {
     p = DEFAULT-NO-BIN
     v = os.get-env('NO_BIN')
     v: {
-        ok -> p = it
+        ok -> {
+            env str = it
+            env.len() > 0 -> p = env
+        }
 
         -> _
     }

@@ -46,12 +46,15 @@ json-num = (j json, key str) (n i64) {
     }
 }
 
-; no-bin: 与 CLI 一致，允许 NO_BIN 覆盖编译器
+; no-bin: 与 CLI 一致，允许 NO_BIN 覆盖编译器（空串忽略，避免 CI output 未导出时覆盖成空）
 no-bin = () (p str) {
     p = E2E-NO-BIN-DEFAULT
     v = os.get-env('NO_BIN')
     v: {
-        ok -> p = it
+        ok -> {
+            env str = it
+            env.len() > 0 -> p = env
+        }
 
         -> _
     }

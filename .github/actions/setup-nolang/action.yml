@@ -44,12 +44,16 @@ inputs:
 outputs:
   version:
     description: Resolved nolang version without the leading "v" (e.g. "1.2.3").
+    value: ${{ steps.resolve.outputs.version }}
   nolang-path:
     description: Absolute path to the downloaded `no` executable.
+    value: ${{ steps.paths.outputs.nolang-path }}
   std-src:
     description: Absolute path to the downloaded standard-library source directory (src/std).
+    value: ${{ steps.paths.outputs.std-src }}
   flavor:
     description: Which binary was actually installed — "embedded" (`no-llvm-*`) or "plain" (`no_*`).
+    value: ${{ steps.paths.outputs.flavor }}
 
 runs:
   using: composite
